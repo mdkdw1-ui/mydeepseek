@@ -24,6 +24,13 @@
             android:textAppearance="?attr/textAppearanceBodySmall" />
 
         <Button
+            android:id="@+id/termuxButton"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Termux" />
+
+        <Button
             android:id="@+id/reloadButton"
             style="?attr/materialButtonOutlinedStyle"
             android:layout_width="wrap_content"

@@ -115,6 +115,10 @@ class MainActivity : AppCompatActivity() {
         binding.stopButton.setOnClickListener {
             stopAgent("사용자 중지")
         }
+
+        binding.termuxButton.setOnClickListener {
+            runTermuxCommand("pwd && whoami && date")
+        }
     }
 
     private fun setupBackNavigation() {
@@ -272,6 +276,45 @@ class MainActivity : AppCompatActivity() {
         } else {
             status("에이전트 중지 · $reason")
             toast("에이전트 중지")
+        }
+    }
+
+    private fun runTermuxCommand(command: String) {
+        if (!TermuxBridge.isInstalled(this)) {
+            toast("Termux 앱이 설치되어 있지 않습니다.")
+            status("Termux 브리지 사용 불가")
+            return
+        }
+
+        if (TermuxBridge.run(this, command)) {
+            status("Termux 명령 전송됨")
+            uiHandler.postDelayed({ pollTermuxResult(0) }, 700)
+        } else {
+            status("Termux 명령 전송 실패")
+            toast("Termux 브리지 실행에 실패했습니다.")
+        }
+    }
+
+    private fun pollTermuxResult(attempt: Int) {
+        if (attempt >= 30) {
+            status("Termux 응답 시간 초과")
+            return
+        }
+
+        val exitCode = TermuxBridge.readExitCode(this)
+        if (exitCode == null) {
+            status("Termux 실행 대기 · ${attempt + 1}s")
+            uiHandler.postDelayed({ pollTermuxResult(attempt + 1) }, 1000)
+            return
+        }
+
+        val output = TermuxBridge.readOutput(this).trim()
+        status("Termux 종료 코드: $exitCode")
+
+        if (output.isNotBlank()) {
+            toast(output.take(400))
+        } else {
+            toast("Termux 완료 · exit $exitCode")
         }
     }
 
