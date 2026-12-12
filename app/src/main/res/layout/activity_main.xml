@@ -67,6 +67,20 @@
             android:orientation="horizontal">
 
             <Button
+                android:id="@+id/agentButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="에이전트 실행" />
+
+            <Button
+                android:id="@+id/stopButton"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="중지"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/deepThinkButton"
                 style="?attr/materialButtonOutlinedStyle"
                 android:layout_width="wrap_content"

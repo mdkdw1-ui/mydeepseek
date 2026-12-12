@@ -2,7 +2,10 @@ package com.dsa.nativeapp
 
 import android.annotation.SuppressLint
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -14,15 +17,29 @@ import androidx.appcompat.app.AppCompatActivity
 import com.dsa.nativeapp.databinding.ActivityMainBinding
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var deepThinkOn = false
 
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var agentRunning = false
+    private var agentTurn = 0
+    private var lastCaptured = ""
+    private var stableCount = 0
+    private var currentTask = ""
+    private val transcript = StringBuilder()
+
     companion object {
         private const val TAG = "DsaNative"
         private const val START_URL = "https://chat.deepseek.com/"
+        private const val MAX_AGENT_TURNS = 3
+        private const val MAX_WAIT_SECONDS = 180
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,6 +107,14 @@ class MainActivity : AppCompatActivity() {
         binding.sendButton.setOnClickListener {
             sendPrompt()
         }
+
+        binding.agentButton.setOnClickListener {
+            startAgent()
+        }
+
+        binding.stopButton.setOnClickListener {
+            stopAgent("사용자 중지")
+        }
     }
 
     private fun setupBackNavigation() {
@@ -105,6 +130,151 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun startAgent() {
+        if (agentRunning) {
+            toast("이미 에이전트가 실행 중입니다.")
+            return
+        }
+
+        val task = binding.promptInput.text?.toString()?.trim().orEmpty()
+        if (task.isEmpty()) {
+            toast("작업 지시를 입력하세요.")
+            return
+        }
+
+        agentRunning = true
+        agentTurn = 0
+        currentTask = task
+        transcript.setLength(0)
+        lastCaptured = ""
+        stableCount = 0
+
+        binding.agentButton.isEnabled = false
+        binding.stopButton.visibility = View.VISIBLE
+        binding.promptInput.text?.clear()
+
+        status("에이전트 시작 · DeepThink 확인 중")
+        forceDeepThink(showToast = false)
+        uiHandler.postDelayed({ sendAgentTurn() }, 400)
+    }
+
+    private fun sendAgentTurn() {
+        if (!agentRunning) return
+
+        val instruction = if (agentTurn == 0) {
+            currentTask
+        } else {
+            "이전 답변을 이어서 진행해줘. 아직 끝나지 않았다면 다음 단계만 수행하고, 완료됐으면 마지막에 DONE이라고 써."
+        }
+
+        val prompt = """
+            [미니 코딩 에이전트]
+            작업:
+            $instruction
+
+            규칙:
+            1. 한국어로 답변해.
+            2. 파일이 필요하면 전체 경로와 전체 코드를 포함해.
+            3. 실행할 수 없는 작업은 그 이유를 짧게 설명해.
+            4. 작업이 끝났으면 응답 마지막에 DONE 이라고 써.
+        """.trimIndent()
+
+        lastCaptured = ""
+        stableCount = 0
+        status("에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS")
+        submitPrompt(prompt, isAgent = true)
+        uiHandler.postDelayed({ pollResponse(0) }, 1800)
+    }
+
+    private fun pollResponse(attempt: Int) {
+        if (!agentRunning) return
+        if (attempt >= MAX_WAIT_SECONDS) {
+            finishAgent("응답 시간 초과", saveTranscript().takeIf { transcript.isNotEmpty() })
+            return
+        }
+
+        runJs(RESPONSE_SCRIPT) { decoded ->
+            if (!agentRunning) return@runJs
+            try {
+                val result = JSONObject(decoded)
+                val text = result.optString("text").trim()
+                val generating = result.optBoolean("generating")
+
+                if (text.isNotBlank() && text == lastCaptured && !generating) {
+                    stableCount++
+                } else {
+                    stableCount = 0
+                }
+                lastCaptured = text
+
+                if (text.isNotBlank() && stableCount >= 2) {
+                    onAgentResponse(text)
+                } else {
+                    status("에이전트 응답 대기 · ${attempt + 1}s")
+                    uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "poll parse failed", e)
+                status("응답 읽기 실패 · 재시도")
+                uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
+            }
+        }
+    }
+
+    private fun onAgentResponse(text: String) {
+        agentTurn++
+        transcript.append("\n\n## Turn ").append(agentTurn).append("\n\n").append(text)
+        val done = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
+        if (!done && agentTurn < MAX_AGENT_TURNS) {
+            status("다음 단계 요청 · ${agentTurn}/$MAX_AGENT_TURNS")
+            sendAgentTurn()
+        } else {
+            val file = saveTranscript()
+            finishAgent("에이전트 완료 · ${agentTurn}턴", file)
+        }
+    }
+
+    private fun saveTranscript(): File {
+        val dir = File(getExternalFilesDir(null), "agent_outputs").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val file = File(dir, "agent_$stamp.md")
+        file.writeText(
+            "# Task\n\n$currentTask\n\n# Transcript\n$transcript\n"
+        )
+        return file
+    }
+
+    private fun finishAgent(message: String, file: File?) {
+        agentRunning = false
+        binding.agentButton.isEnabled = true
+        binding.stopButton.visibility = View.GONE
+
+        if (file != null) {
+            status("$message · ${file.name}")
+            toast("저장 완료: ${file.absolutePath}")
+        } else {
+            status(message)
+            toast(message)
+        }
+    }
+
+    private fun stopAgent(reason: String) {
+        if (!agentRunning) return
+        agentRunning = false
+        binding.agentButton.isEnabled = true
+        binding.stopButton.visibility = View.GONE
+
+        if (transcript.isNotEmpty()) {
+            val file = saveTranscript()
+            status("에이전트 중지 · 부분 저장 ${file.name}")
+            toast("부분 저장: ${file.absolutePath}")
+        } else {
+            status("에이전트 중지 · $reason")
+            toast("에이전트 중지")
+        }
+    }
+
     private fun sendPrompt() {
         val prompt = binding.promptInput.text?.toString()?.trim().orEmpty()
         if (prompt.isEmpty()) {
@@ -116,7 +286,7 @@ class MainActivity : AppCompatActivity() {
         binding.webView.postDelayed({ submitPrompt(prompt) }, 350)
     }
 
-    private fun submitPrompt(prompt: String) {
+    private fun submitPrompt(prompt: String, isAgent: Boolean = false) {
         val quoted = JSONObject.quote(prompt)
         val script = """
             (function() {
@@ -178,15 +348,17 @@ class MainActivity : AppCompatActivity() {
             try {
                 val result = JSONObject(decoded)
                 if (result.optBoolean("ok")) {
-                    binding.promptInput.text?.clear()
+                    if (!isAgent) binding.promptInput.text?.clear()
                     status("전송 완료 · " + result.optString("mode"))
                 } else {
                     status("입력창을 찾지 못했습니다. 로그인 상태를 확인하세요.")
                     toast("DeepSeek 입력창을 찾지 못했습니다.")
+                    if (isAgent) stopAgent("입력창 없음")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "send parse failed", e)
                 status("전송 결과 확인 실패")
+                if (isAgent) stopAgent("전송 실패")
             }
         }
     }
@@ -274,7 +446,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        agentRunning = false
+        uiHandler.removeCallbacksAndMessages(null)
         binding.webView.destroy()
         super.onDestroy()
     }
+
+    private val RESPONSE_SCRIPT = """
+        (function() {
+          const nodes = Array.from(document.querySelectorAll(
+            '.ds-markdown, [class*="markdown"]'
+          ));
+          const text = nodes.length
+            ? (nodes[nodes.length - 1].innerText || '')
+            : '';
+
+          const buttons = Array.from(document.querySelectorAll('button'));
+          const generating = buttons.some(function(button) {
+            const label = (button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '');
+            return /stop|중지|停止|generating/i.test(label);
+          });
+
+          return JSON.stringify({text: text, generating: generating});
+        })();
+    """.trimIndent()
 }
