@@ -2,6 +2,7 @@ package com.dsa.nativeapp
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +22,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -59,12 +62,17 @@ class MainActivity : AppCompatActivity() {
     private var pollingBuild = false
     private var buildFixAttempts = 0
 
+    // Termux 권한 승인 후 이어서 실행할 명령
+    private var pendingTermux: Pair<String, (Int, String) -> Unit>? = null
+
     companion object {
         private const val TAG = "DsaNative"
         private const val START_URL = "https://chat.deepseek.com/"
         private const val MAX_AGENT_TURNS = 5
         private const val MAX_WAIT_SECONDS = 300
         private const val MAX_FIX_ATTEMPTS = 3
+        private const val TERMUX_PERMISSION = "com.termux.permission.RUN_COMMAND"
+        private const val REQUEST_TERMUX_PERMISSION = 1001
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -737,13 +745,67 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // RUN_COMMAND는 위험 권한이라 실행 전에 사용자 승인이 필요합니다.
+        if (ContextCompat.checkSelfPermission(this, TERMUX_PERMISSION)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingTermux = command to onDone
+            status("Termux 실행 권한 요청 중")
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(TERMUX_PERMISSION),
+                REQUEST_TERMUX_PERMISSION
+            )
+            return
+        }
+
         if (TermuxBridge.run(this, command)) {
             status("Termux 명령 전송됨")
             uiHandler.postDelayed({ pollTermuxResult(0, onDone) }, 700)
         } else {
             status("Termux 명령 전송 실패")
-            toast("Termux 브리지 실행에 실패했습니다. allow-external-apps 설정을 확인하세요.")
+            showTermuxSetupDialog()
         }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_TERMUX_PERMISSION) return
+
+        val pending = pendingTermux
+        pendingTermux = null
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            status("Termux 권한 허용됨")
+            if (pending != null) runTermuxCommand(pending.first, pending.second)
+        } else {
+            status("Termux 권한 거부됨")
+            AlertDialog.Builder(this)
+                .setTitle("Termux 권한 필요")
+                .setMessage(
+                    "Termux 명령을 실행하려면 권한 허용이 필요합니다.\n\n" +
+                        "다시 Termux 버튼을 눌러 허용하거나, 설정 > 앱 > DSA Native > 권한에서 허용하세요."
+                )
+                .setPositiveButton("확인", null)
+                .show()
+        }
+    }
+
+    private fun showTermuxSetupDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Termux 브리지 설정 필요")
+            .setMessage(
+                "Termux에서 아래 명령을 한 번 실행하세요.\n\n" +
+                    "mkdir -p ~/.termux\n" +
+                    "echo 'allow-external-apps=true' >> ~/.termux/termux.properties\n" +
+                    "termux-reload-settings\n\n" +
+                    "그다음 DSA로 돌아와 Termux 버튼을 다시 누르세요."
+            )
+            .setPositiveButton("확인", null)
+            .show()
     }
 
     private fun pollTermuxResult(attempt: Int, onDone: (Int, String) -> Unit) {
