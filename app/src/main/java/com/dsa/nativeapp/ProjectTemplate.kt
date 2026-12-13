@@ -292,6 +292,10 @@ object ProjectTemplate {
             branches: [ main, master ]
           workflow_dispatch:
 
+        concurrency:
+          group: build-${'$'}{{ github.ref }}
+          cancel-in-progress: true
+
         jobs:
           build:
             runs-on: ubuntu-latest
