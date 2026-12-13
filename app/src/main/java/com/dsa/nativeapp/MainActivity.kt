@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var agentTurn = 0
     private var lastCaptured = ""
     private var baselineText = ""
+    private var correctionNeeded = false
     private var stableCount = 0
     private var currentTask = ""
     private var agentInstruction = ""
@@ -246,6 +247,7 @@ class MainActivity : AppCompatActivity() {
         stableCount = 0
         pendingFiles.clear()
         pendingCmds.clear()
+        correctionNeeded = false
 
         binding.agentButton.isEnabled = false
         binding.stopButton.visibility = View.VISIBLE
@@ -260,7 +262,7 @@ class MainActivity : AppCompatActivity() {
     private fun formatRules(): String {
         return """
             출력 규칙 (반드시 지킬 것):
-            1. 파일을 만들거나 수정할 때는 아래 형식으로만 출력해. 코드펜스로 감싸지 마.
+            1. 파일을 만들거나 수정할 때는 아래 형식으로만 출력해. 코드펜스로 감싸지 마. 이 형식을 지키지 않으면 파일이 저장되지 않아.
             ===FILE: 저장소 기준 상대 경로===
             파일 전체 내용
             ===END===
@@ -279,7 +281,15 @@ class MainActivity : AppCompatActivity() {
     private fun sendAgentTurn() {
         if (!agentRunning) return
 
-        val prompt = if (agentTurn == 0) {
+        val prompt = if (correctionNeeded) {
+            correctionNeeded = false
+            """
+            방금 답변에서 파일 블록을 찾지 못해 저장하지 못했어.
+            만든 파일들을 설명 없이 아래 형식으로만 다시 출력해. 코드펜스로 감싸지 마.
+
+            ${formatRules()}
+            """.trimIndent()
+        } else if (agentTurn == 0) {
             """
             [DSA 코딩 에이전트]
             현재 저장소: ${settings.repoLabel()} (안드로이드 앱, Kotlin, GitHub Actions로 APK 빌드)
@@ -377,8 +387,19 @@ class MainActivity : AppCompatActivity() {
             "DeepSeek 응답 ${agentTurn}턴 수신 · ${text.length}자 · " +
                 "파일 ${pendingFiles.size}개 · 명령 ${pendingCmds.size}개 · DONE=$done"
         )
+        AppLog.log(
+            "응답 형식 진단 · FILE표시 ${text.split("===FILE:").size - 1}개 · " +
+                "코드펜스 ${text.split("```").size - 1}개"
+        )
 
-        if (!done && agentTurn < MAX_AGENT_TURNS) {
+        if (done && pendingFiles.isEmpty() && pendingCmds.isEmpty() &&
+            agentTurn < MAX_AGENT_TURNS
+        ) {
+            correctionNeeded = true
+            AppLog.log("파일이 없어 형식 교정을 요청합니다")
+            status("파일 형식 재요청 · ${agentTurn}/$MAX_AGENT_TURNS")
+            sendAgentTurn()
+        } else if (!done && agentTurn < MAX_AGENT_TURNS) {
             status("다음 단계 요청 · ${agentTurn}/$MAX_AGENT_TURNS · 파일 ${pendingFiles.size}개")
             sendAgentTurn()
         } else {
@@ -424,6 +445,17 @@ class MainActivity : AppCompatActivity() {
     // ---------- 파일/명령 적용 ----------
 
     private fun manualPush() {
+        if (lastResponseText.isBlank()) {
+            // 앱 재시작 후에도 마지막 저장 기록에서 파일을 건질 수 있게 합니다.
+            val dir = File(getExternalFilesDir(null), "agent_outputs")
+            val latest = dir.listFiles()
+                ?.filter { it.name.endsWith(".md") }
+                ?.maxByOrNull { it.lastModified() }
+            if (latest != null) {
+                lastResponseText = latest.readText()
+                AppLog.log("저장된 기록에서 응답 복원 · ${latest.name}")
+            }
+        }
         if (lastResponseText.isBlank()) {
             toast("먼저 에이전트를 실행해 응답을 받아주세요.")
             return
