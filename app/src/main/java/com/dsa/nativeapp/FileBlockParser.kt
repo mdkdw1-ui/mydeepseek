@@ -18,13 +18,13 @@ object FileBlockParser {
     data class FileBlock(val path: String, val content: String)
     data class CmdBlock(val command: String)
 
-    private val FILE_REGEX = Regex(
-        "===FILE:\\s*(.+?)===\\s*\\n(.*?)\\n===END===",
-        RegexOption.DOT_MATCHES_ALL
-    )
+    // 공백 변형(=== FILE : 경로 ===, === END ===)까지 허용합니다.
+    private val FILE_START_REGEX = Regex("""===\s*FILE\s*:\s*(.+?)\s*===""")
+    private val END_REGEX = Regex("""===\s*END\s*===""")
+    private val DONE_LINE_REGEX = Regex("""(?m)^\s*DONE\s*$""")
 
     private val CMD_REGEX = Regex(
-        "===CMD===\\s*\\n(.*?)\\n===END===",
+        """===\s*CMD\s*===\s*\n(.*?)\n\s*===\s*END\s*===""",
         RegexOption.DOT_MATCHES_ALL
     )
 
@@ -39,11 +39,25 @@ object FileBlockParser {
 
     fun parseFiles(text: String): List<FileBlock> {
         val result = mutableListOf<FileBlock>()
-        for (match in FILE_REGEX.findAll(text)) {
+        // END 표시가 빠져도 다음 FILE 표시까지를 내용으로 봅니다.
+        val starts = FILE_START_REGEX.findAll(text).toList()
+        for ((index, match) in starts.withIndex()) {
             val rawPath = match.groupValues[1].trim().trim('`', '"', '\'')
-            val path = normalizePath(rawPath) ?: continue
-            var content = match.groupValues[2]
-            content = stripCodeFence(content)
+            val pathCandidate = PATH_REGEX.find(rawPath)?.value ?: rawPath
+            val path = normalizePath(pathCandidate) ?: continue
+            val contentStart = match.range.last + 1
+            val contentEnd = if (index + 1 < starts.size) {
+                starts[index + 1].range.first
+            } else {
+                text.length
+            }
+            var content = text.substring(contentStart, contentEnd)
+            END_REGEX.find(content)?.let { end ->
+                content = content.substring(0, end.range.first)
+            }
+            content = DONE_LINE_REGEX.replace(content, "")
+            content = stripCodeFence(content.trim('\n', '\r'))
+            if (content.isBlank()) continue
             if (!content.endsWith("\n")) content += "\n"
             result.add(FileBlock(path, content))
         }
