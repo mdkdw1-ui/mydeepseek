@@ -79,6 +79,7 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_FIX_ATTEMPTS = 3
         private const val TERMUX_PERMISSION = "com.termux.permission.RUN_COMMAND"
         private const val REQUEST_TERMUX_PERMISSION = 1001
+        private const val REQUEST_NOTIFICATION_PERMISSION = 1002
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -234,8 +235,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (taskOverride == null) buildFixAttempts = 0
+        requestNotificationPermission()
         agentRunning = true
-        updateKeepScreenOn()
+        updateBackgroundWork()
         agentTurn = 0
         currentTask = task
         agentInstruction = task
@@ -396,7 +398,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishAgent(message: String, file: File?) {
         agentRunning = false
-        updateKeepScreenOn()
+        updateBackgroundWork()
+        AgentService.notifyDone(this, "에이전트 완료", message)
         binding.agentButton.isEnabled = true
         binding.stopButton.visibility = View.GONE
         status(if (file != null) "$message · ${file.name}" else message)
@@ -405,7 +408,7 @@ class MainActivity : AppCompatActivity() {
     private fun stopAgent(reason: String) {
         if (!agentRunning) return
         agentRunning = false
-        updateKeepScreenOn()
+        updateBackgroundWork()
         binding.agentButton.isEnabled = true
         binding.stopButton.visibility = View.GONE
 
@@ -565,7 +568,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pollingBuild = true
-        updateKeepScreenOn()
+        updateBackgroundWork()
         val client = GitHubClient(settings.token)
         status("빌드 시작 대기 중")
 
@@ -589,14 +592,16 @@ class MainActivity : AppCompatActivity() {
                 if (run.status == "completed") {
                     finished = true
                     pollingBuild = false
-                    updateKeepScreenOn()
+                    updateBackgroundWork()
                     ui {
                         if (run.conclusion == "success") {
                             status("빌드 성공 · APK 받는 중")
                             toast("빌드 성공")
+                            AgentService.notifyDone(this, "빌드 성공", "APK를 받아 설치 화면을 엽니다")
                             downloadAndInstall(run.id)
                         } else {
                             status("빌드 실패 · ${run.conclusion}")
+                            AgentService.notifyDone(this, "빌드 실패", "앱에서 오류 로그를 확인하세요")
                             handleBuildFailure(run.id)
                         }
                     }
@@ -605,7 +610,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (!finished && pollingBuild) {
                 pollingBuild = false
-                updateKeepScreenOn()
+                updateBackgroundWork()
                 status("빌드 확인 시간 초과 · 빌드·APK 버튼으로 다시 확인하세요")
             }
         }
@@ -1295,13 +1300,33 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { block() }
     }
 
-    private fun updateKeepScreenOn() {
+    private fun updateBackgroundWork() {
         uiHandler.post {
             if (agentRunning || pollingBuild) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                AgentService.start(
+                    this,
+                    if (agentRunning) "DeepSeek 에이전트 실행 중" else "빌드 확인 중"
+                )
             } else {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                AgentService.stop(this)
             }
+        }
+    }
+
+    private fun requestNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATION_PERMISSION
+            )
         }
     }
 
