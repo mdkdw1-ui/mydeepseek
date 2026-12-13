@@ -204,14 +204,33 @@ object ProjectTemplate {
         package __PACKAGE__
 
         import android.os.Bundle
+        import android.view.View
         import android.widget.TextView
         import androidx.appcompat.app.AppCompatActivity
+        import androidx.core.view.ViewCompat
+        import androidx.core.view.WindowInsetsCompat
 
         class MainActivity : AppCompatActivity() {
 
             override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
                 setContentView(R.layout.activity_main)
+
+                // 상태바/내비게이션 바/키보드와 겹치지 않게 시스템 여백 적용
+                val root = findViewById<View>(R.id.rootLayout)
+                val basePadding = (24 * resources.displayMetrics.density).toInt()
+                ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+                    val bars = insets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+                    )
+                    view.setPadding(
+                        basePadding + bars.left,
+                        basePadding + bars.top,
+                        basePadding + bars.right,
+                        basePadding + bars.bottom
+                    )
+                    insets
+                }
 
                 val title = findViewById<TextView>(R.id.titleText)
                 title.text = "__APP_NAME__"
@@ -222,6 +241,7 @@ object ProjectTemplate {
     private val ACTIVITY_MAIN = """
         <?xml version="1.0" encoding="utf-8"?>
         <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+            android:id="@+id/rootLayout"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:gravity="center"
