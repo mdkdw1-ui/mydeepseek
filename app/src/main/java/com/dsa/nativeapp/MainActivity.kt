@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var lastCaptured = ""
     private var baselineText = ""
     private var correctionNeeded = false
+    private var reloadedWhileWaiting = false
     private var stableCount = 0
     private var currentTask = ""
     private var agentInstruction = ""
@@ -76,7 +77,7 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "DsaNative"
         private const val START_URL = "https://chat.deepseek.com/"
         private const val MAX_AGENT_TURNS = 5
-        private const val MAX_WAIT_SECONDS = 300
+        private const val MAX_WAIT_SECONDS = 900
         private const val MAX_FIX_ATTEMPTS = 3
         private const val TERMUX_PERMISSION = "com.termux.permission.RUN_COMMAND"
         private const val REQUEST_TERMUX_PERMISSION = 1001
@@ -309,6 +310,7 @@ class MainActivity : AppCompatActivity() {
 
         lastCaptured = ""
         stableCount = 0
+        reloadedWhileWaiting = false
         status("에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS")
         // 전송 전 마지막 응답을 기록해 옛 응답을 새 응답으로 오인하지 않게 합니다.
         runJs(RESPONSE_SCRIPT) { decoded ->
@@ -360,6 +362,11 @@ class MainActivity : AppCompatActivity() {
                     }
                     if ((attempt + 1) % 60 == 0) {
                         logPageState("대기 ${attempt + 1}초")
+                    }
+                    if (attempt >= 180 && !isNew && !reloadedWhileWaiting) {
+                        reloadedWhileWaiting = true
+                        AppLog.log("응답이 없어 페이지를 새로고침합니다")
+                        binding.webView.reload()
                     }
                     status("에이전트 응답 대기 · ${attempt + 1}s")
                     uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
@@ -1194,6 +1201,7 @@ class MainActivity : AppCompatActivity() {
               return JSON.stringify({
                 url: location.href,
                 markdownCount: nodes.length,
+                bodyLength: body.length,
                 bodyTail: body.slice(-200).replace(/\s+/g, ' ')
               });
             })();
@@ -1204,7 +1212,8 @@ class MainActivity : AppCompatActivity() {
                 val result = JSONObject(decoded)
                 AppLog.log(
                     "화면 상태($reason) · ${result.optString("url")} · " +
-                        "응답블록 ${result.optInt("markdownCount")}개"
+                        "응답블록 ${result.optInt("markdownCount")}개 · " +
+                        "본문 ${result.optInt("bodyLength")}자"
                 )
                 AppLog.log("화면 끝부분: ${result.optString("bodyTail")}")
             } catch (e: Exception) {
@@ -1467,7 +1476,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         // 에이전트 실행 중에는 다른 앱을 봐도 DeepSeek 페이지가 멈추지 않게 합니다.
-        if (!agentRunning) binding.webView.onPause()
+        if (!agentRunning) {
+            binding.webView.onPause()
+        } else {
+            binding.webView.resumeTimers()
+        }
         super.onPause()
     }
 
