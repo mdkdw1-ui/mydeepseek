@@ -1,6 +1,7 @@
 package com.dsa.nativeapp
 
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -143,6 +144,102 @@ class GitHubClient(private val token: String) {
             } else {
                 PutResult(false, null, "HTTP $code: ${text.take(300)}")
             }
+        } catch (e: Exception) {
+            PutResult(false, null, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * 여러 파일을 커밋 하나로 묶어 push합니다.
+     * 파일마다 커밋하면 그 수만큼 Actions 빌드가 돌아가므로,
+     * Git Trees API로 한 번에 올려 빌드가 마지막 1개만 돌게 합니다.
+     */
+    fun putFiles(
+        owner: String,
+        repo: String,
+        branch: String,
+        files: List<Pair<String, ByteArray>>,
+        message: String
+    ): PutResult {
+        return try {
+            val base = "$API/repos/$owner/$repo/git"
+
+            // 현재 브랜치 머리 커밋 (빈 저장소면 없음)
+            val (refCode, refText) = request("GET", "$base/ref/heads/$branch")
+            val headSha = if (refCode == 200) {
+                JSONObject(refText).optJSONObject("object")?.optString("sha")
+                    ?.ifBlank { null }
+            } else {
+                null
+            }
+            val baseTreeSha = if (headSha != null) {
+                val (commitCode, commitText) = request("GET", "$base/commits/$headSha")
+                if (commitCode != 200) {
+                    return PutResult(false, null, "커밋 조회 실패 HTTP $commitCode")
+                }
+                JSONObject(commitText).optJSONObject("tree")?.optString("sha")
+                    ?.ifBlank { null }
+            } else {
+                null
+            }
+
+            // 파일별 blob 생성
+            val entries = JSONArray()
+            for ((path, content) in files) {
+                val blobBody = JSONObject()
+                    .put("content", Base64.encodeToString(content, Base64.NO_WRAP))
+                    .put("encoding", "base64")
+                val (blobCode, blobText) = request("POST", "$base/blobs", blobBody)
+                if (blobCode != 201) {
+                    return PutResult(false, null, "$path blob 실패 HTTP $blobCode: ${blobText.take(200)}")
+                }
+                entries.put(
+                    JSONObject()
+                        .put("path", path)
+                        .put("mode", "100644")
+                        .put("type", "blob")
+                        .put("sha", JSONObject(blobText).optString("sha"))
+                )
+            }
+
+            // 트리 생성
+            val treeBody = JSONObject().put("tree", entries)
+            if (baseTreeSha != null) treeBody.put("base_tree", baseTreeSha)
+            val (treeCode, treeText) = request("POST", "$base/trees", treeBody)
+            if (treeCode != 201) {
+                return PutResult(false, null, "트리 생성 실패 HTTP $treeCode: ${treeText.take(200)}")
+            }
+            val treeSha = JSONObject(treeText).optString("sha")
+
+            // 커밋 생성
+            val parents = JSONArray()
+            if (headSha != null) parents.put(headSha)
+            val commitBody = JSONObject()
+                .put("message", message)
+                .put("tree", treeSha)
+                .put("parents", parents)
+            val (newCommitCode, newCommitText) = request("POST", "$base/commits", commitBody)
+            if (newCommitCode != 201) {
+                return PutResult(false, null, "커밋 생성 실패 HTTP $newCommitCode: ${newCommitText.take(200)}")
+            }
+            val newCommitSha = JSONObject(newCommitText).optString("sha")
+
+            // 브랜치 이동
+            val (updateCode, updateText) = if (headSha != null) {
+                request(
+                    "PATCH", "$base/refs/heads/$branch",
+                    JSONObject().put("sha", newCommitSha).put("force", false)
+                )
+            } else {
+                request(
+                    "POST", "$base/refs",
+                    JSONObject().put("ref", "refs/heads/$branch").put("sha", newCommitSha)
+                )
+            }
+            if (updateCode != 200 && updateCode != 201) {
+                return PutResult(false, null, "브랜치 갱신 실패 HTTP $updateCode: ${updateText.take(200)}")
+            }
+            PutResult(true, newCommitSha, null)
         } catch (e: Exception) {
             PutResult(false, null, e.message ?: e.javaClass.simpleName)
         }
