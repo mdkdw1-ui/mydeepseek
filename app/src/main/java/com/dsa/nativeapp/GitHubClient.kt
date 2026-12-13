@@ -100,6 +100,14 @@ class GitHubClient(private val token: String) {
         }
     }
 
+    fun fileExists(owner: String, repo: String, path: String, branch: String): Boolean {
+        return try {
+            getFileSha(owner, repo, path, branch) != null
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun getFileSha(owner: String, repo: String, path: String, branch: String): String? {
         val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
         val (code, text) = request("GET", url)
