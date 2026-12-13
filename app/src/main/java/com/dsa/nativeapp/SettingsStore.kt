@@ -34,6 +34,20 @@ class SettingsStore(context: Context) {
             prefs.edit().putString("branch", value.trim().ifBlank { "main" }).apply()
         }
 
+    /** auto(번갈아) / deepseek / gemini */
+    var providerMode: String
+        get() = prefs.getString("provider_mode", "auto") ?: "auto"
+        set(value) {
+            prefs.edit().putString("provider_mode", value).apply()
+        }
+
+    /** DeepSeek 한도에 걸린 날짜 (yyyy-MM-dd). 그날은 Gemini만 씁니다. */
+    var deepseekLimitedDate: String
+        get() = prefs.getString("deepseek_limited_date", "") ?: ""
+        set(value) {
+            prefs.edit().putString("deepseek_limited_date", value).apply()
+        }
+
     fun isReady(): Boolean {
         return token.isNotBlank() && owner.isNotBlank() && repo.isNotBlank()
     }
