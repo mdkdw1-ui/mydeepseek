@@ -271,8 +271,15 @@ object ProjectTemplate {
                   gradle-version: '8.10.2'
 
               - name: Decode signing keystore
-                if: ${'$'}{{ secrets.KEYSTORE_BASE64 != '' }}
-                run: echo "${'$'}{{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/release.keystore
+                env:
+                  KEYSTORE_BASE64: ${'$'}{{ secrets.KEYSTORE_BASE64 }}
+                run: |
+                  if [ -n "${'$'}KEYSTORE_BASE64" ]; then
+                    echo "${'$'}KEYSTORE_BASE64" | base64 -d > app/release.keystore
+                    echo "keystore decoded"
+                  else
+                    echo "no keystore secret, debug signing fallback"
+                  fi
 
               - name: Build debug APK
                 env:
