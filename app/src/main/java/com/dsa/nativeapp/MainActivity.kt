@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var agentRunning = false
     private var agentTurn = 0
     private var lastCaptured = ""
+    private var baselineText = ""
     private var stableCount = 0
     private var currentTask = ""
     private var agentInstruction = ""
@@ -295,8 +296,17 @@ class MainActivity : AppCompatActivity() {
         lastCaptured = ""
         stableCount = 0
         status("에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS")
-        submitPrompt(prompt, isAgent = true)
-        uiHandler.postDelayed({ pollResponse(0) }, 1800)
+        // 전송 전 마지막 응답을 기록해 옛 응답을 새 응답으로 오인하지 않게 합니다.
+        runJs(RESPONSE_SCRIPT) { decoded ->
+            baselineText = try {
+                JSONObject(decoded).optString("text").trim()
+            } catch (e: Exception) {
+                ""
+            }
+            AppLog.log("전송 전 기존 응답 ${baselineText.length}자 기록")
+            submitPrompt(prompt, isAgent = true)
+            uiHandler.postDelayed({ pollResponse(0) }, 1800)
+        }
     }
 
     private fun pollResponse(attempt: Int) {
@@ -313,21 +323,25 @@ class MainActivity : AppCompatActivity() {
                 val result = JSONObject(decoded)
                 val text = result.optString("text").trim()
                 val generating = result.optBoolean("generating")
+                val isNew = text.isNotBlank() && text != baselineText
 
-                if (text.isNotBlank() && text == lastCaptured && !generating) {
+                if (isNew && text == lastCaptured && !generating) {
                     stableCount++
                 } else {
                     stableCount = 0
                 }
                 lastCaptured = text
 
-                if (text.isNotBlank() && stableCount >= 2) {
+                if (isNew && stableCount >= 2) {
                     onAgentResponse(text)
                 } else {
                     if ((attempt + 1) % 15 == 0) {
                         AppLog.log(
-                            "응답 대기 중 · ${attempt + 1}초 · 받은 글자 ${text.length} · 생성중=$generating"
+                            "응답 대기 중 · ${attempt + 1}초 · 받은 글자 ${if (isNew) text.length else 0} · 생성중=$generating"
                         )
+                    }
+                    if ((attempt + 1) % 60 == 0) {
+                        logPageState("대기 ${attempt + 1}초")
                     }
                     status("에이전트 응답 대기 · ${attempt + 1}s")
                     uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
@@ -1001,27 +1015,39 @@ class MainActivity : AppCompatActivity() {
 
               input.focus();
 
-              if (input.tagName === 'TEXTAREA') {
-                const setter = Object.getOwnPropertyDescriptor(
-                  window.HTMLTextAreaElement.prototype, 'value'
-                ).set;
-                setter.call(input, text);
-              } else {
-                input.innerText = text;
-                const range = document.createRange();
-                range.selectNodeContents(input);
-                range.collapse(false);
-                const selection = window.getSelection();
-                selection.removeAllRanges();
-                selection.addRange(range);
+              // execCommand insertText가 React/contenteditable에 가장 확실하게 들어갑니다.
+              let inserted = false;
+              try {
+                document.execCommand('selectAll', false, null);
+                inserted = document.execCommand('insertText', false, text);
+              } catch (e) {
+                inserted = false;
               }
-
-              input.dispatchEvent(new InputEvent('input', {
-                bubbles: true,
-                inputType: 'insertText',
-                data: text
-              }));
-              input.dispatchEvent(new Event('change', {bubbles:true}));
+              const current = input.tagName === 'TEXTAREA'
+                ? input.value
+                : (input.innerText || '');
+              if (!inserted || !current || current.indexOf(text.substring(0, 20)) === -1) {
+                if (input.tagName === 'TEXTAREA') {
+                  const setter = Object.getOwnPropertyDescriptor(
+                    window.HTMLTextAreaElement.prototype, 'value'
+                  ).set;
+                  setter.call(input, text);
+                } else {
+                  input.innerText = text;
+                  const range = document.createRange();
+                  range.selectNodeContents(input);
+                  range.collapse(false);
+                  const selection = window.getSelection();
+                  selection.removeAllRanges();
+                  selection.addRange(range);
+                }
+                input.dispatchEvent(new InputEvent('input', {
+                  bubbles: true,
+                  inputType: 'insertText',
+                  data: text
+                }));
+                input.dispatchEvent(new Event('change', {bubbles:true}));
+              }
 
               function labelOf(el) {
                 return (el.getAttribute('aria-label') || '') + ' ' +
@@ -1103,6 +1129,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun logPageState(reason: String) {
+        val script = """
+            (function() {
+              const nodes = document.querySelectorAll('.ds-markdown, [class*="markdown"]');
+              const body = (document.body ? document.body.innerText : '') || '';
+              return JSON.stringify({
+                url: location.href,
+                markdownCount: nodes.length,
+                bodyTail: body.slice(-200).replace(/\s+/g, ' ')
+              });
+            })();
+        """.trimIndent()
+
+        runJs(script) { decoded ->
+            try {
+                val result = JSONObject(decoded)
+                AppLog.log(
+                    "화면 상태($reason) · ${result.optString("url")} · " +
+                        "응답블록 ${result.optInt("markdownCount")}개"
+                )
+                AppLog.log("화면 끝부분: ${result.optString("bodyTail")}")
+            } catch (e: Exception) {
+                Log.e(TAG, "log page state failed", e)
+            }
+        }
+    }
+
     private fun verifySubmitted(prompt: String, isAgent: Boolean, attempt: Int) {
         val script = """
             (function() {
@@ -1131,6 +1184,7 @@ class MainActivity : AppCompatActivity() {
                 val inputEmpty = result.optBoolean("inputEmpty")
                 val generating = result.optBoolean("generating")
                 AppLog.log("전송 확인 · 입력창 비움=$inputEmpty · 생성중=$generating")
+                if (!generating) logPageState("전송 확인")
                 if (!inputEmpty && !generating) {
                     if (attempt == 0) {
                         AppLog.log("전송이 안 된 것으로 보여 다시 시도합니다")
@@ -1350,11 +1404,16 @@ class MainActivity : AppCompatActivity() {
 
           const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
           const generating = buttons.some(function(button) {
-            const label = (button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '');
+            const label = (button.getAttribute('aria-label') || '') + ' ' +
+              (button.innerText || '') + ' ' + (button.className || '');
             return /stop|중지|停止|generating/i.test(label);
           });
 
-          return JSON.stringify({text: text, generating: generating});
+          return JSON.stringify({
+            text: text,
+            generating: generating,
+            count: nodes.length
+          });
         })();
     """.trimIndent()
 }
