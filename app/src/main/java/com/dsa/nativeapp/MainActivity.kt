@@ -334,12 +334,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 lastCaptured = text
 
-                if (isNew && stableCount >= 2) {
+                val hasDone = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(text)
+                val waitedEnough = attempt >= 20 || hasDone
+                if (isNew && stableCount >= 6 && waitedEnough) {
                     onAgentResponse(text)
                 } else {
                     if ((attempt + 1) % 15 == 0) {
                         AppLog.log(
-                            "응답 대기 중 · ${attempt + 1}초 · 받은 글자 ${if (isNew) text.length else 0} · 생성중=$generating"
+                            "응답 대기 중 · ${attempt + 1}초 · 받은 글자 ${if (isNew) text.length else 0} · " +
+                                "응답블록 ${result.optInt("count")}개 · 생성중=$generating"
                         )
                     }
                     if ((attempt + 1) % 60 == 0) {
@@ -1413,9 +1417,15 @@ class MainActivity : AppCompatActivity() {
 
     private val RESPONSE_SCRIPT = """
         (function() {
-          const nodes = Array.from(document.querySelectorAll(
+          const all = Array.from(document.querySelectorAll(
             '.ds-markdown, [class*="markdown"]'
           ));
+          // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
+          const nodes = all.filter(function(el) {
+            return !all.some(function(other) {
+              return other !== el && other.contains(el);
+            });
+          });
           const text = nodes.length
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
