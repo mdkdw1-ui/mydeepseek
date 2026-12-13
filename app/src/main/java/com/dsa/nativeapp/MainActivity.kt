@@ -13,6 +13,7 @@ import android.os.Looper
 import android.text.InputType
 import android.util.Log
 import android.view.View
+import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -234,6 +235,7 @@ class MainActivity : AppCompatActivity() {
 
         if (taskOverride == null) buildFixAttempts = 0
         agentRunning = true
+        updateKeepScreenOn()
         agentTurn = 0
         currentTask = task
         agentInstruction = task
@@ -390,6 +392,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishAgent(message: String, file: File?) {
         agentRunning = false
+        updateKeepScreenOn()
         binding.agentButton.isEnabled = true
         binding.stopButton.visibility = View.GONE
         status(if (file != null) "$message · ${file.name}" else message)
@@ -398,6 +401,7 @@ class MainActivity : AppCompatActivity() {
     private fun stopAgent(reason: String) {
         if (!agentRunning) return
         agentRunning = false
+        updateKeepScreenOn()
         binding.agentButton.isEnabled = true
         binding.stopButton.visibility = View.GONE
 
@@ -557,6 +561,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pollingBuild = true
+        updateKeepScreenOn()
         val client = GitHubClient(settings.token)
         status("빌드 시작 대기 중")
 
@@ -580,6 +585,7 @@ class MainActivity : AppCompatActivity() {
                 if (run.status == "completed") {
                     finished = true
                     pollingBuild = false
+                    updateKeepScreenOn()
                     ui {
                         if (run.conclusion == "success") {
                             status("빌드 성공 · APK 받는 중")
@@ -595,6 +601,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (!finished && pollingBuild) {
                 pollingBuild = false
+                updateKeepScreenOn()
                 status("빌드 확인 시간 초과 · 빌드·APK 버튼으로 다시 확인하세요")
             }
         }
@@ -1284,6 +1291,16 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { block() }
     }
 
+    private fun updateKeepScreenOn() {
+        uiHandler.post {
+            if (agentRunning || pollingBuild) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
     private fun status(message: String) {
         AppLog.logStatus(message)
         uiHandler.post { binding.statusText.text = message }
@@ -1376,7 +1393,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        binding.webView.onPause()
+        // 에이전트 실행 중에는 다른 앱을 봐도 DeepSeek 페이지가 멈추지 않게 합니다.
+        if (!agentRunning) binding.webView.onPause()
         super.onPause()
     }
 
