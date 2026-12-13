@@ -328,7 +328,10 @@ class MainActivity : AppCompatActivity() {
     private fun pollResponse(attempt: Int) {
         if (!agentRunning) return
         if (attempt >= MAX_WAIT_SECONDS) {
-            finishAgent("응답 시간 초과", saveTranscript().takeIf { transcript.isNotEmpty() })
+            finishAgent(
+                "응답 시간 초과",
+                if (transcript.isNotEmpty()) saveTranscript() else null
+            )
             handlePendingBlocks()
             return
         }
@@ -461,32 +464,41 @@ class MainActivity : AppCompatActivity() {
     // ---------- 파일/명령 적용 ----------
 
     private fun manualPush() {
-        if (lastResponseText.isBlank()) {
-            // 앱 재시작 후에도 마지막 저장 기록에서 파일을 건질 수 있게 합니다.
-            val dir = File(getExternalFilesDir(null), "agent_outputs")
-            val latest = dir.listFiles()
-                ?.filter { it.name.endsWith(".md") }
-                ?.maxByOrNull { it.lastModified() }
-            if (latest != null) {
-                lastResponseText = latest.readText()
-                AppLog.log("저장된 기록에서 응답 복원 · ${latest.name}")
-            }
-        }
-        if (lastResponseText.isBlank()) {
-            toast("먼저 에이전트를 실행해 응답을 받아주세요.")
-            return
-        }
         pendingFiles.clear()
         pendingCmds.clear()
-        for (block in FileBlockParser.parseFiles(lastResponseText)) {
-            pendingFiles[block.path] = block
+
+        fun collect(text: String): Boolean {
+            pendingFiles.clear()
+            pendingCmds.clear()
+            for (block in FileBlockParser.parseFiles(text)) {
+                pendingFiles[block.path] = block
+            }
+            pendingCmds.addAll(FileBlockParser.parseCmds(text))
+            return pendingFiles.isNotEmpty() || pendingCmds.isNotEmpty()
         }
-        pendingCmds.addAll(FileBlockParser.parseCmds(lastResponseText))
-        if (pendingFiles.isEmpty() && pendingCmds.isEmpty()) {
-            toast("응답에서 파일/명령 블록을 찾지 못했습니다.")
+
+        if (lastResponseText.isNotBlank() && collect(lastResponseText)) {
+            handlePendingBlocks()
             return
         }
-        handlePendingBlocks()
+
+        // 앱 재시작 후에도 저장 기록에서 파일을 건질 수 있게 합니다.
+        // 빈 기록이 최신일 수 있어 파일이 나오는 기록까지 거슬러 봅니다.
+        val dir = File(getExternalFilesDir(null), "agent_outputs")
+        val transcripts = dir.listFiles()
+            ?.filter { it.name.endsWith(".md") }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        for (file in transcripts) {
+            val text = file.readText()
+            if (collect(text)) {
+                lastResponseText = text
+                AppLog.log("저장된 기록에서 응답 복원 · ${file.name} · 파일 ${pendingFiles.size}개")
+                handlePendingBlocks()
+                return
+            }
+        }
+        toast("응답에서 파일/명령 블록을 찾지 못했습니다.")
     }
 
     private fun handlePendingBlocks() {
