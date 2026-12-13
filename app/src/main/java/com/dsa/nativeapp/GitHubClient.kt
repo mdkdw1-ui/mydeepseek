@@ -1,0 +1,250 @@
+package com.dsa.nativeapp
+
+import android.util.Base64
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+/**
+ * GitHub REST API 클라이언트.
+ * 모든 메서드는 블로킹 호출이므로 백그라운드 스레드에서 실행해야 합니다.
+ */
+class GitHubClient(private val token: String) {
+
+    data class RunInfo(
+        val id: Long,
+        val status: String,
+        val conclusion: String?,
+        val headSha: String,
+        val htmlUrl: String,
+        val createdAt: String
+    )
+
+    data class ArtifactInfo(
+        val id: Long,
+        val name: String,
+        val archiveDownloadUrl: String,
+        val sizeBytes: Long
+    )
+
+    data class PutResult(val ok: Boolean, val commitSha: String?, val error: String?)
+
+    companion object {
+        private const val API = "https://api.github.com"
+    }
+
+    private fun encodePath(path: String): String {
+        return path.split("/").joinToString("/") {
+            URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+        }
+    }
+
+    private fun request(method: String, url: String, body: JSONObject? = null): Pair<Int, String> {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = method
+            conn.connectTimeout = 15000
+            conn.readTimeout = 30000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            conn.setRequestProperty("User-Agent", "DSA-Native")
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to text
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 토큰 검증. 성공하면 로그인 아이디, 실패하면 null. */
+    fun validateToken(): String? {
+        return try {
+            val (code, text) = request("GET", "$API/user")
+            if (code == 200) JSONObject(text).optString("login").ifBlank { null } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 새 저장소 생성. 성공하면 true. */
+    fun createRepo(name: String, isPrivate: Boolean, description: String): Boolean {
+        return try {
+            val body = JSONObject()
+                .put("name", name)
+                .put("private", isPrivate)
+                .put("description", description)
+                .put("auto_init", false)
+            val (code, _) = request("POST", "$API/user/repos", body)
+            code == 201
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    fun repoExists(owner: String, repo: String): Boolean {
+        return try {
+            val (code, _) = request("GET", "$API/repos/$owner/$repo")
+            code == 200
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun getFileSha(owner: String, repo: String, path: String, branch: String): String? {
+        val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+        val (code, text) = request("GET", url)
+        if (code != 200) return null
+        return JSONObject(text).optString("sha").ifBlank { null }
+    }
+
+    /**
+     * 파일 하나를 생성/수정 커밋합니다.
+     * 기존 파일이면 현재 SHA를 읽어 함께 보냅니다.
+     */
+    fun putFile(
+        owner: String,
+        repo: String,
+        path: String,
+        content: ByteArray,
+        message: String,
+        branch: String
+    ): PutResult {
+        return try {
+            val sha = getFileSha(owner, repo, path, branch)
+            val body = JSONObject()
+                .put("message", message)
+                .put("content", Base64.encodeToString(content, Base64.NO_WRAP))
+                .put("branch", branch)
+            if (sha != null) body.put("sha", sha)
+
+            val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}"
+            val (code, text) = request("PUT", url, body)
+            if (code == 200 || code == 201) {
+                val commitSha = JSONObject(text).optJSONObject("commit")?.optString("sha")
+                PutResult(true, commitSha, null)
+            } else {
+                PutResult(false, null, "HTTP $code: ${text.take(300)}")
+            }
+        } catch (e: Exception) {
+            PutResult(false, null, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun parseRun(obj: JSONObject): RunInfo {
+        return RunInfo(
+            id = obj.optLong("id"),
+            status = obj.optString("status"),
+            conclusion = if (obj.isNull("conclusion")) null else obj.optString("conclusion"),
+            headSha = obj.optString("head_sha"),
+            htmlUrl = obj.optString("html_url"),
+            createdAt = obj.optString("created_at")
+        )
+    }
+
+    fun latestRun(owner: String, repo: String, branch: String): RunInfo? {
+        return try {
+            val url = "$API/repos/$owner/$repo/actions/runs?branch=$branch&per_page=1"
+            val (code, text) = request("GET", url)
+            if (code != 200) return null
+            val runs = JSONObject(text).optJSONArray("workflow_runs") ?: return null
+            if (runs.length() == 0) null else parseRun(runs.getJSONObject(0))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun getRun(owner: String, repo: String, runId: Long): RunInfo? {
+        return try {
+            val (code, text) = request("GET", "$API/repos/$owner/$repo/actions/runs/$runId")
+            if (code != 200) null else parseRun(JSONObject(text))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun listArtifacts(owner: String, repo: String, runId: Long): List<ArtifactInfo> {
+        return try {
+            val url = "$API/repos/$owner/$repo/actions/runs/$runId/artifacts"
+            val (code, text) = request("GET", url)
+            if (code != 200) return emptyList()
+            val arr = JSONObject(text).optJSONArray("artifacts") ?: return emptyList()
+            val result = mutableListOf<ArtifactInfo>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                result.add(
+                    ArtifactInfo(
+                        id = obj.optLong("id"),
+                        name = obj.optString("name"),
+                        archiveDownloadUrl = obj.optString("archive_download_url"),
+                        sizeBytes = obj.optLong("size_in_bytes")
+                    )
+                )
+            }
+            result
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * 인증이 필요한 다운로드 URL(아티팩트/로그)을 파일로 받습니다.
+     * GitHub는 302로 서명된 저장소 URL을 주므로, 리다이렉트 대상에는
+     * 인증 헤더를 붙이지 않고 따라갑니다.
+     */
+    fun downloadToFile(url: String, dest: File): Boolean {
+        var current = url
+        var withAuth = true
+        try {
+            for (hop in 0 until 5) {
+                val conn = URL(current).openConnection() as HttpURLConnection
+                try {
+                    conn.requestMethod = "GET"
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 120000
+                    conn.instanceFollowRedirects = false
+                    if (withAuth) {
+                        conn.setRequestProperty("Authorization", "Bearer $token")
+                        conn.setRequestProperty("Accept", "application/vnd.github+json")
+                    }
+                    conn.setRequestProperty("User-Agent", "DSA-Native")
+
+                    val code = conn.responseCode
+                    when {
+                        code in 301..308 -> {
+                            val location = conn.getHeaderField("Location") ?: return false
+                            current = location
+                            withAuth = false
+                        }
+                        code == 200 -> {
+                            dest.parentFile?.mkdirs()
+                            conn.inputStream.use { input ->
+                                dest.outputStream().use { output -> input.copyTo(output) }
+                            }
+                            return dest.exists() && dest.length() > 0
+                        }
+                        else -> return false
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            return false
+        } catch (e: Exception) {
+            return false
+        }
+    }
+
+    fun downloadRunLogs(owner: String, repo: String, runId: Long, destZip: File): Boolean {
+        return downloadToFile("$API/repos/$owner/$repo/actions/runs/$runId/logs", destZip)
+    }
+}
