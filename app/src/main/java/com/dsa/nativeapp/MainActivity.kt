@@ -227,7 +227,8 @@ class MainActivity : AppCompatActivity() {
             명령어
             ===END===
             4. 설명은 한국어로 짧게 써.
-            5. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
+            5. 앱 코드를 수정했으면 app/build.gradle.kts의 versionName을 0.01 올리고(예: 1.00 -> 1.01) versionCode도 1 올려서, 그 파일 전체를 함께 출력해.
+            6. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
         """.trimIndent()
     }
 
