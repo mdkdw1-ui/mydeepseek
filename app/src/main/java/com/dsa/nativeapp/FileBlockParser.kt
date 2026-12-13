@@ -34,7 +34,7 @@ object FileBlockParser {
     )
 
     private val PATH_REGEX = Regex(
-        "([A-Za-z0-9_./-]+\.(?:kt|kts|xml|gradle|properties|json|ya?ml|md|txt|gitignore))"
+        """([A-Za-z0-9_./-]+\.(?:kt|kts|xml|gradle|properties|json|ya?ml|md|txt|gitignore))"""
     )
 
     fun parseFiles(text: String): List<FileBlock> {
