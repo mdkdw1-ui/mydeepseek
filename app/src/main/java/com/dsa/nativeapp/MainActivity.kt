@@ -389,8 +389,17 @@ class MainActivity : AppCompatActivity() {
         )
         AppLog.log(
             "응답 형식 진단 · FILE표시 ${text.split("===FILE:").size - 1}개 · " +
+                "END표시 ${text.split("===END===").size - 1}개 · " +
                 "코드펜스 ${text.split("```").size - 1}개"
         )
+        val fileMarkerIndex = text.indexOf("===FILE:")
+        if (fileMarkerIndex >= 0 && pendingFiles.isEmpty()) {
+            val snippet = text.substring(
+                fileMarkerIndex,
+                minOf(text.length, fileMarkerIndex + 160)
+            ).replace("\n", " / ")
+            AppLog.log("FILE 표시 주변 원문: $snippet")
+        }
 
         if (done && pendingFiles.isEmpty() && pendingCmds.isEmpty() &&
             agentTurn < MAX_AGENT_TURNS
@@ -1121,7 +1130,7 @@ class MainActivity : AppCompatActivity() {
                   const clickables = Array.from(
                     node.querySelectorAll('button, [role="button"]')
                   ).filter(function(el) {
-                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload/i.test(labelOf(el))
+                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload|stop|중지|停止/i.test(labelOf(el))
                       && !el.disabled
                       && el.getAttribute('aria-disabled') !== 'true'
                       && el.offsetParent !== null;
@@ -1234,10 +1243,13 @@ class MainActivity : AppCompatActivity() {
                 AppLog.log("전송 확인 · 입력창 비움=$inputEmpty · 생성중=$generating")
                 if (!generating) logPageState("전송 확인")
                 if (!inputEmpty && !generating) {
-                    if (attempt == 0) {
-                        AppLog.log("전송이 안 된 것으로 보여 다시 시도합니다")
-                        status("전송 재시도 중")
-                        submitPrompt(prompt, isAgent, attempt + 1)
+                    if (attempt < 4) {
+                        AppLog.log("전송이 안 된 것으로 보여 다시 시도합니다 · ${attempt + 1}/4")
+                        status("전송 재시도 중 · ${attempt + 1}/4")
+                        uiHandler.postDelayed(
+                            { submitPrompt(prompt, isAgent, attempt + 1) },
+                            5000
+                        )
                     } else {
                         status("전송 실패 · DeepSeek 입력창을 확인하세요")
                         toast("전송이 안 됐습니다. DeepSeek 화면을 확인하세요.")
