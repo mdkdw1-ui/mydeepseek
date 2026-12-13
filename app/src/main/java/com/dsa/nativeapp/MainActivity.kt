@@ -1,8 +1,12 @@
 package com.dsa.nativeapp
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -77,6 +81,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(this)
+        installCrashLogger()
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (e: Exception) {
+            "?"
+        }
+        AppLog.log("DSA Native v$version")
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -164,6 +176,10 @@ class MainActivity : AppCompatActivity() {
             stopAgent("사용자 중지")
         }
 
+        binding.logButton.setOnClickListener {
+            showLogDialog()
+        }
+
         binding.termuxButton.setOnClickListener {
             runTermuxCommand("pwd && whoami && date") { exitCode, output ->
                 if (output.isNotBlank()) toast(output.take(400))
@@ -230,6 +246,7 @@ class MainActivity : AppCompatActivity() {
         binding.stopButton.visibility = View.VISIBLE
         if (taskOverride == null) binding.promptInput.text?.clear()
 
+        AppLog.log("에이전트 시작 · 지시: ${task.take(100)}")
         status("에이전트 시작 · DeepThink 확인 중")
         forceDeepThink(showToast = false)
         uiHandler.postDelayed({ sendAgentTurn() }, 400)
@@ -329,6 +346,10 @@ class MainActivity : AppCompatActivity() {
         pendingCmds.addAll(FileBlockParser.parseCmds(text))
 
         val done = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        AppLog.log(
+            "DeepSeek 응답 ${agentTurn}턴 수신 · ${text.length}자 · " +
+                "파일 ${pendingFiles.size}개 · 명령 ${pendingCmds.size}개 · DONE=$done"
+        )
 
         if (!done && agentTurn < MAX_AGENT_TURNS) {
             status("다음 단계 요청 · ${agentTurn}/$MAX_AGENT_TURNS · 파일 ${pendingFiles.size}개")
@@ -461,8 +482,10 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (result.ok) {
                     if (result.commitSha != null) lastCommitSha = result.commitSha
+                    AppLog.log("push OK · ${file.path} · ${result.commitSha?.take(7) ?: ""}")
                 } else {
                     errors.add("${file.path}: ${result.error}")
+                    AppLog.log("push 실패 · ${file.path}: ${result.error}")
                 }
             }
 
@@ -574,6 +597,7 @@ class MainActivity : AppCompatActivity() {
 
             val dir = File(getExternalFilesDir(null), "downloads").apply { mkdirs() }
             val zipFile = File(dir, "artifact_$runId.zip")
+            AppLog.log("아티팩트 다운로드 · ${artifact.name} · ${artifact.sizeBytes} bytes")
             status("APK 다운로드 중 · ${artifact.name}")
             if (!client.downloadToFile(artifact.archiveDownloadUrl, zipFile)) {
                 ui {
@@ -823,6 +847,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val output = TermuxBridge.readOutput(this).trim()
+        AppLog.log("Termux 종료 · exit=$exitCode · 출력 ${output.length}자")
+        if (output.isNotBlank()) {
+            AppLog.log("Termux 출력: ${output.lineSequence().first().take(120)}")
+        }
         status("Termux 종료 코드: $exitCode")
         onDone(exitCode, output)
     }
@@ -1102,6 +1130,7 @@ class MainActivity : AppCompatActivity() {
                 block()
             } catch (e: Exception) {
                 Log.e(TAG, "background failed", e)
+                AppLog.log("백그라운드 작업 실패: ${e.javaClass.simpleName}: ${e.message}")
                 ui { status("작업 실패: ${e.message}") }
             }
         }.start()
@@ -1112,7 +1141,61 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun status(message: String) {
+        AppLog.logStatus(message)
         uiHandler.post { binding.statusText.text = message }
+    }
+
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            AppLog.log("앱 충돌: ${error.javaClass.simpleName}: ${error.message}")
+            AppLog.log(error.stackTraceToString().take(3000))
+            previous?.uncaughtException(thread, error)
+        }
+    }
+
+    private fun showLogDialog() {
+        val scroll = ScrollView(this)
+        val textView = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        scroll.addView(textView)
+
+        fun refresh() {
+            textView.text = AppLog.text().ifBlank { "(로그 없음)" }
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        }
+        refresh()
+
+        val refresher = object : Runnable {
+            override fun run() {
+                refresh()
+                uiHandler.postDelayed(this, 2000)
+            }
+        }
+        uiHandler.postDelayed(refresher, 2000)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("로그 (2초마다 갱신)")
+            .setView(scroll)
+            .setPositiveButton("복사") { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("DSA 로그", AppLog.text()))
+                toast("로그 복사됨")
+            }
+            .setNeutralButton("지우기", null)
+            .setNegativeButton("닫기", null)
+            .setOnDismissListener { uiHandler.removeCallbacks(refresher) }
+            .show()
+
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            AppLog.clear()
+            refresh()
+        }
     }
 
     private fun toast(message: String) {
