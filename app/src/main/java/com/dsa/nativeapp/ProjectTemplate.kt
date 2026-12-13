@@ -42,6 +42,10 @@ object ProjectTemplate {
             block("app/src/main/java/$pkgPath/MainActivity.kt", MAIN_ACTIVITY),
             block("app/src/main/res/layout/activity_main.xml", ACTIVITY_MAIN),
             block("app/src/main/res/values/themes.xml", THEMES),
+            block("app/src/main/res/drawable/ic_launcher_foreground.xml", ICON_FOREGROUND),
+            block("app/src/main/res/drawable/ic_launcher_background.xml", ICON_BACKGROUND),
+            block("app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml", ICON_ADAPTIVE),
+            block("app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml", ICON_ADAPTIVE),
             block(".github/workflows/android.yml", WORKFLOW)
         )
     }
@@ -92,6 +96,9 @@ object ProjectTemplate {
         .externalNativeBuild
         .cxx
         local.properties
+        *.p12
+        *.keystore
+        release.keystore
     """.trimIndent() + "\n"
 
     private val APP_BUILD_GRADLE = """
@@ -99,6 +106,15 @@ object ProjectTemplate {
             id("com.android.application")
             id("org.jetbrains.kotlin.android")
         }
+
+        // 고정 서명 키: GitHub Secrets(KEYSTORE_BASE64 등)가 있으면 그 키로 서명해
+        // 덮어쓰기 업데이트가 가능하게 하고, 없으면 디버그 키로 폴백합니다.
+        // 버전은 0.01씩 올립니다 (1.00 -> 1.01 ...), versionCode도 함께 1씩 올립니다.
+        val ksFile = file(System.getenv("KEYSTORE_PATH") ?: "release.keystore")
+        val ksPassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
+        val ksAlias = System.getenv("KEY_ALIAS") ?: ""
+        val ksKeyPassword = System.getenv("KEY_PASSWORD") ?: ""
+        val hasKeystore = ksFile.exists()
 
         android {
             namespace = "__PACKAGE__"
@@ -108,8 +124,33 @@ object ProjectTemplate {
                 applicationId = "__PACKAGE__"
                 minSdk = 26
                 targetSdk = 35
-                versionCode = 1
-                versionName = "1.0"
+                versionCode = 100
+                versionName = "1.00"
+            }
+
+            signingConfigs {
+                if (hasKeystore) {
+                    create("release") {
+                        storeFile = ksFile
+                        storePassword = ksPassword
+                        storeType = "PKCS12"
+                        keyAlias = ksAlias
+                        keyPassword = ksKeyPassword
+                    }
+                }
+            }
+
+            buildTypes {
+                debug {
+                    if (hasKeystore) {
+                        signingConfig = signingConfigs.getByName("release")
+                    }
+                }
+                release {
+                    if (hasKeystore) {
+                        signingConfig = signingConfigs.getByName("release")
+                    }
+                }
             }
 
             buildFeatures {
@@ -141,6 +182,8 @@ object ProjectTemplate {
 
             <application
                 android:allowBackup="true"
+                android:icon="@mipmap/ic_launcher"
+                android:roundIcon="@mipmap/ic_launcher_round"
                 android:label="__APP_NAME__"
                 android:supportsRtl="true"
                 android:theme="@style/Theme.App">
@@ -227,7 +270,16 @@ object ProjectTemplate {
                 with:
                   gradle-version: '8.10.2'
 
+              - name: Decode signing keystore
+                if: ${'$'}{{ secrets.KEYSTORE_BASE64 != '' }}
+                run: echo "${'$'}{{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/release.keystore
+
               - name: Build debug APK
+                env:
+                  KEYSTORE_PATH: release.keystore
+                  KEYSTORE_PASSWORD: ${'$'}{{ secrets.KEYSTORE_PASSWORD }}
+                  KEY_ALIAS: ${'$'}{{ secrets.KEY_ALIAS }}
+                  KEY_PASSWORD: ${'$'}{{ secrets.KEY_PASSWORD }}
                 run: gradle assembleDebug --stacktrace
 
               - name: Upload APK
@@ -235,5 +287,56 @@ object ProjectTemplate {
                 with:
                   name: __REPO_NAME__-debug
                   path: app/build/outputs/apk/debug/app-debug.apk
+    """.trimIndent() + "\n"
+
+    private val ICON_FOREGROUND = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:width="108dp"
+            android:height="108dp"
+            android:viewportWidth="108"
+            android:viewportHeight="108">
+            <path
+                android:pathData="M38,38 L26,54 L38,70"
+                android:strokeColor="#FFFFFF"
+                android:strokeWidth="6.5"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:fillColor="#00000000" />
+            <path
+                android:pathData="M70,38 L82,54 L70,70"
+                android:strokeColor="#FFFFFF"
+                android:strokeWidth="6.5"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:fillColor="#00000000" />
+            <path
+                android:pathData="M59,33 L49,75"
+                android:strokeColor="#38BDF8"
+                android:strokeWidth="6.5"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:fillColor="#00000000" />
+        </vector>
+    """.trimIndent() + "\n"
+
+    private val ICON_BACKGROUND = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <shape xmlns:android="http://schemas.android.com/apk/res/android"
+            android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#1450A0"
+                android:endColor="#0B1F3A"
+                android:type="linear" />
+        </shape>
+    """.trimIndent() + "\n"
+
+    private val ICON_ADAPTIVE = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@drawable/ic_launcher_background" />
+            <foreground android:drawable="@drawable/ic_launcher_foreground" />
+        </adaptive-icon>
     """.trimIndent() + "\n"
 }
