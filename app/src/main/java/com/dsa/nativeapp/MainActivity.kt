@@ -324,6 +324,11 @@ class MainActivity : AppCompatActivity() {
                 if (text.isNotBlank() && stableCount >= 2) {
                     onAgentResponse(text)
                 } else {
+                    if ((attempt + 1) % 15 == 0) {
+                        AppLog.log(
+                            "응답 대기 중 · ${attempt + 1}초 · 받은 글자 ${text.length} · 생성중=$generating"
+                        )
+                    }
                     status("에이전트 응답 대기 · ${attempt + 1}s")
                     uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
                 }
@@ -981,7 +986,7 @@ class MainActivity : AppCompatActivity() {
         binding.webView.postDelayed({ submitPrompt(prompt) }, 350)
     }
 
-    private fun submitPrompt(prompt: String, isAgent: Boolean = false) {
+    private fun submitPrompt(prompt: String, isAgent: Boolean = false, attempt: Int = 0) {
         val quoted = JSONObject.quote(prompt)
         val script = """
             (function() {
@@ -1018,24 +1023,63 @@ class MainActivity : AppCompatActivity() {
               }));
               input.dispatchEvent(new Event('change', {bubbles:true}));
 
-              const buttons = Array.from(document.querySelectorAll('button'));
-              const sendButton = buttons.find(function(button) {
-                const label = (button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '');
-                return /send|发送/i.test(label) && !button.disabled;
-              });
-
-              if (sendButton) {
-                setTimeout(function() { sendButton.click(); }, 120);
-                return JSON.stringify({ok:true, mode:'button'});
+              function labelOf(el) {
+                return (el.getAttribute('aria-label') || '') + ' ' +
+                  (el.innerText || '') + ' ' + (el.className || '');
               }
 
-              input.dispatchEvent(new KeyboardEvent('keydown', {
-                key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
-              }));
-              input.dispatchEvent(new KeyboardEvent('keyup', {
-                key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
-              }));
-              return JSON.stringify({ok:true, mode:'enter'});
+              function findSend() {
+                const all = Array.from(
+                  document.querySelectorAll('button, [role="button"]')
+                );
+                const byLabel = all.find(function(el) {
+                  return /send|发送|전송/i.test(labelOf(el))
+                    && !el.disabled
+                    && el.getAttribute('aria-disabled') !== 'true';
+                });
+                if (byLabel) return byLabel;
+
+                // 입력창 주변에서 토글류를 제외한 마지막 클릭 요소가 보통 전송 버튼
+                let node = input;
+                for (let depth = 0; depth < 6 && node; depth++) {
+                  node = node.parentElement;
+                  if (!node) break;
+                  const clickables = Array.from(
+                    node.querySelectorAll('button, [role="button"]')
+                  ).filter(function(el) {
+                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload/i.test(labelOf(el))
+                      && !el.disabled
+                      && el.getAttribute('aria-disabled') !== 'true'
+                      && el.offsetParent !== null;
+                  });
+                  if (clickables.length > 0) {
+                    return clickables[clickables.length - 1];
+                  }
+                }
+                return null;
+              }
+
+              let tries = 0;
+              function attemptSend() {
+                const btn = findSend();
+                if (btn) {
+                  btn.click();
+                  return;
+                }
+                tries++;
+                if (tries < 8) {
+                  setTimeout(attemptSend, 300);
+                  return;
+                }
+                input.dispatchEvent(new KeyboardEvent('keydown', {
+                  key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
+                }));
+                input.dispatchEvent(new KeyboardEvent('keyup', {
+                  key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
+                }));
+              }
+              setTimeout(attemptSend, 400);
+              return JSON.stringify({ok:true});
             })();
         """.trimIndent()
 
@@ -1044,7 +1088,8 @@ class MainActivity : AppCompatActivity() {
                 val result = JSONObject(decoded)
                 if (result.optBoolean("ok")) {
                     if (!isAgent) binding.promptInput.text?.clear()
-                    status("전송 완료 · " + result.optString("mode"))
+                    status("DeepSeek에 전송 중")
+                    uiHandler.postDelayed({ verifySubmitted(prompt, isAgent, attempt) }, 3500)
                 } else {
                     status("입력창을 찾지 못했습니다. 로그인 상태를 확인하세요.")
                     toast("DeepSeek 입력창을 찾지 못했습니다.")
@@ -1054,6 +1099,51 @@ class MainActivity : AppCompatActivity() {
                 Log.e(TAG, "send parse failed", e)
                 status("전송 결과 확인 실패")
                 if (isAgent) stopAgent("전송 실패")
+            }
+        }
+    }
+
+    private fun verifySubmitted(prompt: String, isAgent: Boolean, attempt: Int) {
+        val script = """
+            (function() {
+              const input = document.querySelector('textarea')
+                || document.querySelector('[contenteditable="true"]');
+              const value = input
+                ? (input.value !== undefined ? input.value : (input.innerText || ''))
+                : '';
+              const buttons = Array.from(
+                document.querySelectorAll('button, [role="button"]')
+              );
+              const generating = buttons.some(function(el) {
+                const label = (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '');
+                return /stop|중지|停止/i.test(label);
+              });
+              return JSON.stringify({
+                inputEmpty: !value || value.trim().length === 0,
+                generating: generating
+              });
+            })();
+        """.trimIndent()
+
+        runJs(script) { decoded ->
+            try {
+                val result = JSONObject(decoded)
+                val inputEmpty = result.optBoolean("inputEmpty")
+                val generating = result.optBoolean("generating")
+                AppLog.log("전송 확인 · 입력창 비움=$inputEmpty · 생성중=$generating")
+                if (!inputEmpty && !generating) {
+                    if (attempt == 0) {
+                        AppLog.log("전송이 안 된 것으로 보여 다시 시도합니다")
+                        status("전송 재시도 중")
+                        submitPrompt(prompt, isAgent, attempt + 1)
+                    } else {
+                        status("전송 실패 · DeepSeek 입력창을 확인하세요")
+                        toast("전송이 안 됐습니다. DeepSeek 화면을 확인하세요.")
+                        if (isAgent) stopAgent("전송 실패")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "verify submit failed", e)
             }
         }
     }
@@ -1258,7 +1348,7 @@ class MainActivity : AppCompatActivity() {
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
 
-          const buttons = Array.from(document.querySelectorAll('button'));
+          const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
           const generating = buttons.some(function(button) {
             const label = (button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '');
             return /stop|중지|停止|generating/i.test(label);
