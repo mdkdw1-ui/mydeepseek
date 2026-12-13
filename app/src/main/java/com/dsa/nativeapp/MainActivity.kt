@@ -54,6 +54,9 @@ class MainActivity : AppCompatActivity() {
     private var agentTurn = 0
     private var lastCaptured = ""
     private var baselineText = ""
+    private var currentProvider = "deepseek"
+    private var lastAgentPrompt = ""
+    private var pendingProviderSend: (() -> Unit)? = null
     private var correctionNeeded = false
     private var reloadedWhileWaiting = false
     private var stableCount = 0
@@ -76,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "DsaNative"
         private const val START_URL = "https://chat.deepseek.com/"
+        private const val GEMINI_URL = "https://gemini.google.com/app"
         private const val MAX_AGENT_TURNS = 5
         private const val MAX_WAIT_SECONDS = 900
         private const val MAX_FIX_ATTEMPTS = 3
@@ -140,8 +144,17 @@ class MainActivity : AppCompatActivity() {
         binding.webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (url?.contains("chat.deepseek.com") == true) {
-                    status("로그인 세션 유지 중 · 저장소 ${settings.repoLabel()}")
+                if (url?.contains("chat.deepseek.com") == true ||
+                    url?.contains("gemini.google.com") == true
+                ) {
+                    status(
+                        "${providerLabel()} 로그인 세션 · 저장소 ${settings.repoLabel()}"
+                    )
+                }
+                val pending = pendingProviderSend
+                if (pending != null) {
+                    pendingProviderSend = null
+                    binding.webView.postDelayed({ pending() }, 1500)
                 }
             }
         }
@@ -161,13 +174,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.newChatButton.setOnClickListener {
-            binding.webView.loadUrl(START_URL)
-            status("새 대화 열기")
+            binding.webView.loadUrl(providerUrl())
+            status("새 대화 열기 · ${providerLabel()}")
         }
 
         binding.deepThinkButton.setOnClickListener {
-            forceDeepThink(showToast = true)
+            val next = if (currentProvider == "deepseek") "gemini" else "deepseek"
+            switchProvider(next) {
+                status("${providerLabel()}로 전환했습니다")
+            }
         }
+        updateProviderButton()
 
         binding.sendButton.setOnClickListener {
             sendPrompt()
@@ -314,17 +331,25 @@ class MainActivity : AppCompatActivity() {
         lastCaptured = ""
         stableCount = 0
         reloadedWhileWaiting = false
-        status("에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS")
-        // 전송 전 마지막 응답을 기록해 옛 응답을 새 응답으로 오인하지 않게 합니다.
-        runJs(RESPONSE_SCRIPT) { decoded ->
-            baselineText = try {
-                JSONObject(decoded).optString("text").trim()
-            } catch (e: Exception) {
-                ""
+        lastAgentPrompt = prompt
+        val provider = chooseProviderForTurn(agentTurn)
+        status(
+            "에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS · " +
+                if (provider == "gemini") "Gemini" else "DeepSeek"
+        )
+        switchProvider(provider) {
+            if (currentProvider == "deepseek") forceDeepThink(showToast = false)
+            // 전송 전 마지막 응답을 기록해 옛 응답을 새 응답으로 오인하지 않게 합니다.
+            runJs(RESPONSE_SCRIPT) { decoded ->
+                baselineText = try {
+                    JSONObject(decoded).optString("text").trim()
+                } catch (e: Exception) {
+                    ""
+                }
+                AppLog.log("전송 전 기존 응답 ${baselineText.length}자 기록")
+                submitPrompt(prompt, isAgent = true)
+                uiHandler.postDelayed({ pollResponse(0) }, 1800)
             }
-            AppLog.log("전송 전 기존 응답 ${baselineText.length}자 기록")
-            submitPrompt(prompt, isAgent = true)
-            uiHandler.postDelayed({ pollResponse(0) }, 1800)
         }
     }
 
@@ -346,6 +371,21 @@ class MainActivity : AppCompatActivity() {
                 val text = result.optString("text").trim()
                 val generating = result.optBoolean("generating")
                 val isNew = text.isNotBlank() && text != baselineText
+
+                if (result.optBoolean("limitHit") && currentProvider == "deepseek") {
+                    settings.deepseekLimitedDate = today()
+                    AppLog.log("DeepSeek 한도 감지 · 오늘은 Gemini만 사용합니다")
+                    status("DeepSeek 한도 · Gemini로 전환해 다시 보냅니다")
+                    toast("DeepSeek 한도 도달 · Gemini로 전환합니다")
+                    switchProvider("gemini") {
+                        baselineText = ""
+                        lastCaptured = ""
+                        stableCount = 0
+                        submitPrompt(lastAgentPrompt, isAgent = true)
+                        uiHandler.postDelayed({ pollResponse(0) }, 1800)
+                    }
+                    return@runJs
+                }
 
                 if (isNew && text == lastCaptured && !generating) {
                     stableCount++
@@ -1186,6 +1226,53 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- DeepSeek 웹 조작 ----------
 
+    private fun providerLabel(): String =
+        if (currentProvider == "gemini") "Gemini" else "DeepSeek"
+
+    private fun providerUrl(): String =
+        if (currentProvider == "gemini") GEMINI_URL else START_URL
+
+    private fun today(): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.KOREA)
+            .format(java.util.Date())
+
+    private fun updateProviderButton() {
+        binding.deepThinkButton.text =
+            if (currentProvider == "gemini") "Gemini 사용 중" else "DeepSeek 사용 중"
+    }
+
+    private fun switchProvider(provider: String, after: () -> Unit) {
+        if (provider == currentProvider) {
+            after()
+            return
+        }
+        currentProvider = provider
+        updateProviderButton()
+        AppLog.log("제공자 전환 · ${providerLabel()}")
+        pendingProviderSend = after
+        binding.webView.loadUrl(providerUrl())
+        // 페이지 로드 콜백이 안 와도 진행되게 안전장치
+        uiHandler.postDelayed({
+            val pending = pendingProviderSend
+            if (pending != null) {
+                pendingProviderSend = null
+                pending()
+            }
+        }, 12000)
+    }
+
+    /** 자동 모드: 턴마다 번갈아, DeepSeek 한도 걸린 날은 Gemini만 */
+    private fun chooseProviderForTurn(turn: Int): String {
+        return when (settings.providerMode) {
+            "deepseek" -> "deepseek"
+            "gemini" -> "gemini"
+            else -> {
+                if (settings.deepseekLimitedDate == today()) "gemini"
+                else if (turn % 2 == 0) "deepseek" else "gemini"
+            }
+        }
+    }
+
     private fun sendPrompt() {
         val prompt = binding.promptInput.text?.toString()?.trim().orEmpty()
         if (prompt.isEmpty()) {
@@ -1270,7 +1357,7 @@ class MainActivity : AppCompatActivity() {
                   const clickables = Array.from(
                     node.querySelectorAll('button, [role="button"]')
                   ).filter(function(el) {
-                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload|stop|중지|停止/i.test(labelOf(el))
+                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload|stop|중지|停止|마이크|mic|도구|tools|모델|model/i.test(labelOf(el))
                       && !el.disabled
                       && el.getAttribute('aria-disabled') !== 'true'
                       && el.offsetParent !== null;
@@ -1633,7 +1720,8 @@ class MainActivity : AppCompatActivity() {
     private val RESPONSE_SCRIPT = """
         (function() {
           const all = Array.from(document.querySelectorAll(
-            '.ds-markdown, [class*="markdown"]'
+            '.ds-markdown, [class*="markdown"], message-content, ' +
+            '.model-response-text, [class*="response-content"]'
           ));
           // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
           const nodes = all.filter(function(el) {
@@ -1652,10 +1740,14 @@ class MainActivity : AppCompatActivity() {
             return /stop|중지|停止|generating/i.test(label);
           });
 
+          const body = (document.body ? document.body.innerText : '') || '';
+          const limitHit = /사용 한도|한도에 도달|서버 과부하|rate limit|usage limit|overloaded|too many requests/i
+            .test(body.slice(-3000));
           return JSON.stringify({
             text: text,
             generating: generating,
-            count: nodes.length
+            count: nodes.length,
+            limitHit: limitHit
           });
         })();
     """.trimIndent()
