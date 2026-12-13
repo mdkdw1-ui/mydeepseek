@@ -276,6 +276,7 @@ class MainActivity : AppCompatActivity() {
             5. 앱 코드를 수정했으면 app/build.gradle.kts의 versionName을 0.01 올리고(예: 1.00 -> 1.01) versionCode도 1 올려서, 그 파일 전체를 함께 출력해.
             6. 화면 아래쪽 버튼이 시스템 내비게이션 바와 겹치지 않게, 루트 뷰에 WindowInsets(systemBars + ime) 여백을 적용해.
             7. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
+            8. .github/workflows/android.yml과 app/build.gradle.kts의 서명 설정(KEYSTORE 환경변수 블록)은 삭제하거나 바꾸지 마.
         """.trimIndent()
     }
 
@@ -502,6 +503,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePendingBlocks() {
+        if (pendingFiles.isEmpty() && pendingCmds.isEmpty()) return
+
+        // 저장소에 워크플로 등 빌드 파일이 없으면 자동으로 채워 넣습니다.
+        if (pendingFiles.isNotEmpty() && settings.token.isNotBlank() &&
+            settings.owner.isNotBlank() && settings.repo.isNotBlank()
+        ) {
+            val client = GitHubClient(settings.token)
+            val owner = settings.owner
+            val repo = settings.repo
+            val branch = settings.branch
+            status("빌드 설정 확인 중 · $owner/$repo")
+            bg {
+                for (scaffold in ProjectTemplate.scaffoldFiles(repo)) {
+                    if (!pendingFiles.containsKey(scaffold.path) &&
+                        !client.fileExists(owner, repo, scaffold.path, branch)
+                    ) {
+                        pendingFiles[scaffold.path] = scaffold
+                        AppLog.log("빌드 설정 자동 추가 · ${scaffold.path}")
+                    }
+                }
+                ui { showPendingDialog() }
+            }
+            return
+        }
+        showPendingDialog()
+    }
+
+    private fun showPendingDialog() {
         val files = pendingFiles.values.toList()
         val cmds = pendingCmds.toList()
         if (files.isEmpty() && cmds.isEmpty()) return
@@ -551,7 +580,11 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    private fun pushFiles(files: List<FileBlockParser.FileBlock>, thenBuild: Boolean) {
+    private fun pushFiles(
+        files: List<FileBlockParser.FileBlock>,
+        thenBuild: Boolean,
+        onDone: (() -> Unit)? = null
+    ) {
         val owner = settings.owner
         val repo = settings.repo
         val branch = settings.branch
@@ -590,6 +623,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     status("push 완료 · 파일 ${files.size}개")
                     toast("push 완료")
+                    onDone?.invoke()
                     if (thenBuild) pollBuild(lastCommitSha)
                 }
             }
@@ -1001,7 +1035,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         val appNameInput = dialogEdit("앱 이름 (예: 메모장)", "")
-        val repoNameInput = dialogEdit("저장소 이름 (영문, 예: mymemo)", "")
+        val repoNameInput = dialogEdit("저장소 이름 (영문, 예: test02)", "")
+        // test01, test02 ... 순서로 비어 있는 다음 번호를 자동으로 채웁니다.
+        val owner = settings.owner
+        val client = GitHubClient(settings.token)
+        bg {
+            var next = 1
+            while (next < 100 &&
+                client.repoExists(owner, "test%02d".format(next))
+            ) {
+                next++
+            }
+            val suggested = "test%02d".format(next)
+            ui {
+                if (repoNameInput.text.isNullOrBlank()) {
+                    repoNameInput.setText(suggested)
+                }
+            }
+        }
         val form = dialogForm(
             dialogLabel("앱 이름"), appNameInput,
             dialogLabel("저장소 이름"), repoNameInput,
@@ -1054,11 +1105,40 @@ class MainActivity : AppCompatActivity() {
                     .setTitle("템플릿 push 확인")
                     .setMessage("$owner/$repoName 에 기본 파일 ${files.size}개를 push하고 빌드할까요?")
                     .setPositiveButton("push하고 빌드") { _, _ ->
-                        pushFiles(files, thenBuild = true)
+                        pushFiles(files, thenBuild = true) {
+                            linkTermuxRepo(owner, repoName)
+                        }
                         toast("빌드 후 작업 지시를 입력하고 에이전트를 실행하세요.")
                     }
                     .setNegativeButton("취소", null)
                     .show()
+            }
+        }
+    }
+
+    /** 새 저장소를 Termux 홈에 clone하고 push까지 되게 연동합니다. */
+    private fun linkTermuxRepo(owner: String, repoName: String) {
+        if (!TermuxBridge.isInstalled(this)) {
+            AppLog.log("Termux가 없어 자동 연동을 건너뜁니다")
+            return
+        }
+        val token = settings.token
+        val command = """
+            cd ~ && if [ -d "$repoName/.git" ]; then
+              cd "$repoName" && git pull --ff-only
+            else
+              git clone "https://github.com/$owner/$repoName.git" && cd "$repoName"
+            fi && git remote set-url origin "https://x-access-token:$token@github.com/$owner/$repoName.git" && git config user.name "$owner" && git config user.email "$owner@users.noreply.github.com" && echo "Termux 연동 완료: ~/$repoName" && git log --oneline -1
+        """.trimIndent()
+        AppLog.log("Termux 자동 연동 시작 · ~/$repoName")
+        runTermuxCommand(command) { code, output ->
+            AppLog.log("Termux 연동 종료 코드 $code")
+            if (code == 0) {
+                toast("Termux 연동 완료 · ~/$repoName")
+                status("Termux 연동 완료 · ~/$repoName")
+            } else {
+                toast("Termux 연동 실패 · 로그 확인")
+                status("Termux 연동 실패 · ${output.lineSequence().lastOrNull() ?: ""}")
             }
         }
     }
