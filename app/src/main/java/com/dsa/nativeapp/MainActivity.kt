@@ -278,6 +278,7 @@ class MainActivity : AppCompatActivity() {
             7. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
             8. .github/workflows/android.yml과 app/build.gradle.kts의 서명 설정(KEYSTORE 환경변수 블록)은 삭제하거나 바꾸지 마.
             9. Termux 명령에 gh CLI를 쓰지 마. 빌드 실패 로그는 앱이 자동으로 제공하니 CMD로 조회하지 마.
+            10. versionCode를 현재보다 낮추지 마. 서명 환경변수 이름(KEYSTORE_PATH 등)을 바꾸지 마.
         """.trimIndent()
     }
 
@@ -766,7 +767,7 @@ class MainActivity : AppCompatActivity() {
             ui {
                 val scroll = ScrollView(this)
                 val textView = TextView(this).apply {
-                    text = tail.takeLast(2000)
+                    text = tail.takeLast(6000)
                     textSize = 11f
                     val pad = (16 * resources.displayMetrics.density).toInt()
                     setPadding(pad, pad, pad, pad)
@@ -798,7 +799,7 @@ class MainActivity : AppCompatActivity() {
             수정된 파일은 전체 내용으로 출력해.
 
             오류 로그:
-            ${logTail.takeLast(6000)}
+            $logTail
         """.trimIndent()
 
         status("DeepSeek에 수정 요청 · ${buildFixAttempts}/$MAX_FIX_ATTEMPTS")
@@ -825,7 +826,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractLogTail(zipFile: File, maxChars: Int = 8000): String {
+    /**
+     * 빌드 로그에서 실제 오류 줄만 골라 전달합니다.
+     * 로그 끝부분만 자르면 스택 트레이스만 남고 컴파일 오류가 잘립니다.
+     */
+    private fun extractLogTail(zipFile: File, maxChars: Int = 12000): String {
         return try {
             val entries = mutableListOf<Pair<String, String>>()
             ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
@@ -841,7 +846,39 @@ class MainActivity : AppCompatActivity() {
             val buildEntries = entries.filter { it.first.contains("build", true) }
             val chosen = if (buildEntries.isNotEmpty()) buildEntries else entries
             val combined = chosen.joinToString("\n") { it.second }
-            if (combined.length > maxChars) combined.takeLast(maxChars) else combined
+
+            // GitHub 로그 줄 앞의 타임스탬프 제거
+            val lines = combined.lines().map { line ->
+                line.replace(Regex("^\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z\\s*"), "")
+            }
+
+            val errorPattern = Regex(
+                "e: file:|error:|ERROR:|FAILED|Unresolved reference|AAPT|" +
+                    "Execution failed|FAILURE:|What went wrong|Caused by:|" +
+                    "does not exist|not found|mismatch|incompatible",
+                RegexOption.IGNORE_CASE
+            )
+            val picked = mutableListOf<String>()
+            var contextLeft = 0
+            for (line in lines) {
+                val isError = errorPattern.containsMatchIn(line)
+                if (isError || contextLeft > 0) {
+                    if (picked.lastOrNull() != line) picked.add(line)
+                    if (line.contains("What went wrong")) contextLeft = 12
+                    else if (contextLeft > 0) contextLeft--
+                }
+            }
+
+            val errorText = picked.joinToString("\n").trim()
+            val tail = lines.takeLast(40).joinToString("\n").trim()
+            val result = when {
+                errorText.isBlank() -> combined.takeLast(maxChars)
+                errorText.length >= maxChars -> errorText.take(maxChars)
+                else -> errorText + "\n\n--- 로그 끝부분 ---\n" +
+                    tail.take(maxChars - errorText.length)
+            }
+            AppLog.log("빌드 오류 로그 추출 · 오류 ${picked.size}줄 · ${result.length}자")
+            result
         } catch (e: Exception) {
             Log.e(TAG, "extract log failed", e)
             "(로그 읽기 실패: ${e.message})"
