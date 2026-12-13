@@ -79,6 +79,7 @@ object TermuxBridge {
             context.startService(intent)
             true
         } catch (e: Exception) {
+            android.util.Log.e("DsaNative", "Termux RUN_COMMAND failed", e)
             false
         }
     }
