@@ -277,6 +277,7 @@ class MainActivity : AppCompatActivity() {
             6. 화면 아래쪽 버튼이 시스템 내비게이션 바와 겹치지 않게, 루트 뷰에 WindowInsets(systemBars + ime) 여백을 적용해.
             7. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
             8. .github/workflows/android.yml과 app/build.gradle.kts의 서명 설정(KEYSTORE 환경변수 블록)은 삭제하거나 바꾸지 마.
+            9. Termux 명령에 gh CLI를 쓰지 마. 빌드 실패 로그는 앱이 자동으로 제공하니 CMD로 조회하지 마.
         """.trimIndent()
     }
 
@@ -948,11 +949,15 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Termux 브리지 설정 필요")
             .setMessage(
-                "Termux에서 아래 명령을 한 번 실행하세요.\n\n" +
+                "Termux가 명령을 받지 못했거나 결과를 쓰지 못했습니다.\n\n" +
+                    "1. Termux에서 아래 명령을 한 번 실행하세요.\n" +
                     "mkdir -p ~/.termux\n" +
                     "echo 'allow-external-apps=true' >> ~/.termux/termux.properties\n" +
-                    "termux-reload-settings\n\n" +
-                    "그다음 DSA로 돌아와 Termux 버튼을 다시 누르세요."
+                    "termux-reload-settings\n" +
+                    "termux-setup-storage\n\n" +
+                    "2. 설정 > 앱 > Termux > 권한에서 파일/모든 파일 접근을 허용하세요.\n" +
+                    "3. 설정 > 앱 > Termux > 배터리에서 제한 없음을 선택하세요.\n\n" +
+                    "그다음 DSA로 돌아와 다시 시도하세요."
             )
             .setPositiveButton("확인", null)
             .show()
@@ -961,6 +966,8 @@ class MainActivity : AppCompatActivity() {
     private fun pollTermuxResult(attempt: Int, onDone: (Int, String) -> Unit) {
         if (attempt >= 120) {
             status("Termux 응답 시간 초과")
+            AppLog.log("Termux 응답 시간 초과 · 설정 확인 필요")
+            showTermuxSetupDialog()
             onDone(-1, "시간 초과")
             return
         }
