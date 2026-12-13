@@ -22,6 +22,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.dsa.nativeapp.databinding.ActivityMainBinding
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -69,6 +71,17 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // 상태바/내비게이션 바/키보드와 겹치지 않게 시스템 여백 적용
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+            )
+            val extraBottom = (8 * resources.displayMetrics.density).toInt()
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom + extraBottom)
+            insets
+        }
+
         settings = SettingsStore(this)
         WebView.setWebContentsDebuggingEnabled(true)
 
@@ -228,7 +241,8 @@ class MainActivity : AppCompatActivity() {
             ===END===
             4. 설명은 한국어로 짧게 써.
             5. 앱 코드를 수정했으면 app/build.gradle.kts의 versionName을 0.01 올리고(예: 1.00 -> 1.01) versionCode도 1 올려서, 그 파일 전체를 함께 출력해.
-            6. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
+            6. 화면 아래쪽 버튼이 시스템 내비게이션 바와 겹치지 않게, 루트 뷰에 WindowInsets(systemBars + ime) 여백을 적용해.
+            7. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
         """.trimIndent()
     }
 
