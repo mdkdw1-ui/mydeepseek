@@ -1,9 +1,11 @@
 package com.dsa.nativeapp
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.util.Log
 import android.view.View
 import android.webkit.ConsoleMessage
@@ -11,9 +13,15 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import com.dsa.nativeapp.databinding.ActivityMainBinding
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -21,31 +29,47 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var settings: SettingsStore
     private var deepThinkOn = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
+
+    // 에이전트 상태
     private var agentRunning = false
     private var agentTurn = 0
     private var lastCaptured = ""
     private var stableCount = 0
     private var currentTask = ""
+    private var agentInstruction = ""
     private val transcript = StringBuilder()
+    private var lastResponseText = ""
+
+    // 응답에서 추출한 파일/명령
+    private val pendingFiles = LinkedHashMap<String, FileBlockParser.FileBlock>()
+    private val pendingCmds = mutableListOf<FileBlockParser.CmdBlock>()
+
+    // 빌드 상태
+    private var pollingBuild = false
+    private var buildFixAttempts = 0
 
     companion object {
         private const val TAG = "DsaNative"
         private const val START_URL = "https://chat.deepseek.com/"
-        private const val MAX_AGENT_TURNS = 3
-        private const val MAX_WAIT_SECONDS = 180
+        private const val MAX_AGENT_TURNS = 5
+        private const val MAX_WAIT_SECONDS = 300
+        private const val MAX_FIX_ATTEMPTS = 3
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        settings = SettingsStore(this)
         WebView.setWebContentsDebuggingEnabled(true)
 
         setupWebView()
@@ -53,19 +77,22 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
 
         binding.webView.loadUrl(START_URL)
+        status("저장소: ${settings.repoLabel()} · DeepSeek 연결 중")
     }
+
+    // ---------- WebView ----------
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
-        val settings = binding.webView.settings
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.databaseEnabled = true
-        settings.loadWithOverviewMode = true
-        settings.useWideViewPort = true
-        settings.builtInZoomControls = false
-        settings.displayZoomControls = false
-        settings.mediaPlaybackRequiresUserGesture = false
+        val webSettings = binding.webView.settings
+        webSettings.javaScriptEnabled = true
+        webSettings.domStorageEnabled = true
+        webSettings.databaseEnabled = true
+        webSettings.loadWithOverviewMode = true
+        webSettings.useWideViewPort = true
+        webSettings.builtInZoomControls = false
+        webSettings.displayZoomControls = false
+        webSettings.mediaPlaybackRequiresUserGesture = false
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -76,7 +103,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url?.contains("chat.deepseek.com") == true) {
-                    status("로그인 세션 유지 중 · DeepThink 강제 준비")
+                    status("로그인 세션 유지 중 · 저장소 ${settings.repoLabel()}")
                 }
             }
         }
@@ -117,7 +144,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.termuxButton.setOnClickListener {
-            runTermuxCommand("pwd && whoami && date")
+            runTermuxCommand("pwd && whoami && date") { exitCode, output ->
+                if (output.isNotBlank()) toast(output.take(400))
+                else toast("Termux 완료 · exit $exitCode")
+            }
+        }
+
+        binding.settingsButton.setOnClickListener {
+            showSettingsDialog()
+        }
+
+        binding.newAppButton.setOnClickListener {
+            showNewAppDialog()
+        }
+
+        binding.pushButton.setOnClickListener {
+            manualPush()
+        }
+
+        binding.buildButton.setOnClickListener {
+            checkBuildManually()
         }
     }
 
@@ -134,54 +180,77 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun startAgent() {
+    // ---------- 에이전트 ----------
+
+    private fun startAgent(taskOverride: String? = null) {
         if (agentRunning) {
             toast("이미 에이전트가 실행 중입니다.")
             return
         }
 
-        val task = binding.promptInput.text?.toString()?.trim().orEmpty()
+        val task = taskOverride ?: binding.promptInput.text?.toString()?.trim().orEmpty()
         if (task.isEmpty()) {
             toast("작업 지시를 입력하세요.")
             return
         }
 
+        if (taskOverride == null) buildFixAttempts = 0
         agentRunning = true
         agentTurn = 0
         currentTask = task
+        agentInstruction = task
         transcript.setLength(0)
         lastCaptured = ""
         stableCount = 0
+        pendingFiles.clear()
+        pendingCmds.clear()
 
         binding.agentButton.isEnabled = false
         binding.stopButton.visibility = View.VISIBLE
-        binding.promptInput.text?.clear()
+        if (taskOverride == null) binding.promptInput.text?.clear()
 
         status("에이전트 시작 · DeepThink 확인 중")
         forceDeepThink(showToast = false)
         uiHandler.postDelayed({ sendAgentTurn() }, 400)
     }
 
+    private fun formatRules(): String {
+        return """
+            출력 규칙 (반드시 지킬 것):
+            1. 파일을 만들거나 수정할 때는 아래 형식으로만 출력해. 코드펜스로 감싸지 마.
+            ===FILE: 저장소 기준 상대 경로===
+            파일 전체 내용
+            ===END===
+            2. 수정하는 파일도 일부가 아닌 전체 내용을 출력해. 생략 표시를 쓰지 마.
+            3. Termux에서 실행할 명령이 필요하면 아래 형식으로 출력해.
+            ===CMD===
+            명령어
+            ===END===
+            4. 설명은 한국어로 짧게 써.
+            5. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
+        """.trimIndent()
+    }
+
     private fun sendAgentTurn() {
         if (!agentRunning) return
 
-        val instruction = if (agentTurn == 0) {
-            currentTask
-        } else {
-            "이전 답변을 이어서 진행해줘. 아직 끝나지 않았다면 다음 단계만 수행하고, 완료됐으면 마지막에 DONE이라고 써."
-        }
+        val prompt = if (agentTurn == 0) {
+            """
+            [DSA 코딩 에이전트]
+            현재 저장소: ${settings.repoLabel()} (안드로이드 앱, Kotlin, GitHub Actions로 APK 빌드)
 
-        val prompt = """
-            [미니 코딩 에이전트]
             작업:
-            $instruction
+            $agentInstruction
 
-            규칙:
-            1. 한국어로 답변해.
-            2. 파일이 필요하면 전체 경로와 전체 코드를 포함해.
-            3. 실행할 수 없는 작업은 그 이유를 짧게 설명해.
-            4. 작업이 끝났으면 응답 마지막에 DONE 이라고 써.
-        """.trimIndent()
+            ${formatRules()}
+            """.trimIndent()
+        } else {
+            """
+            이전 답변을 이어서 진행해줘. 아직 끝나지 않았다면 남은 파일/명령만 같은 형식으로 출력하고, 완료됐으면 마지막 줄에 DONE 이라고 써.
+
+            ${formatRules()}
+            """.trimIndent()
+        }
 
         lastCaptured = ""
         stableCount = 0
@@ -194,6 +263,7 @@ class MainActivity : AppCompatActivity() {
         if (!agentRunning) return
         if (attempt >= MAX_WAIT_SECONDS) {
             finishAgent("응답 시간 초과", saveTranscript().takeIf { transcript.isNotEmpty() })
+            handlePendingBlocks()
             return
         }
 
@@ -227,15 +297,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun onAgentResponse(text: String) {
         agentTurn++
+        lastResponseText = text
         transcript.append("\n\n## Turn ").append(agentTurn).append("\n\n").append(text)
+
+        for (block in FileBlockParser.parseFiles(text)) {
+            pendingFiles[block.path] = block
+        }
+        pendingCmds.addAll(FileBlockParser.parseCmds(text))
+
         val done = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
 
         if (!done && agentTurn < MAX_AGENT_TURNS) {
-            status("다음 단계 요청 · ${agentTurn}/$MAX_AGENT_TURNS")
+            status("다음 단계 요청 · ${agentTurn}/$MAX_AGENT_TURNS · 파일 ${pendingFiles.size}개")
             sendAgentTurn()
         } else {
             val file = saveTranscript()
-            finishAgent("에이전트 완료 · ${agentTurn}턴", file)
+            finishAgent("에이전트 완료 · ${agentTurn}턴 · 파일 ${pendingFiles.size}개", file)
+            handlePendingBlocks()
         }
     }
 
@@ -243,9 +321,7 @@ class MainActivity : AppCompatActivity() {
         val dir = File(getExternalFilesDir(null), "agent_outputs").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val file = File(dir, "agent_$stamp.md")
-        file.writeText(
-            "# Task\n\n$currentTask\n\n# Transcript\n$transcript\n"
-        )
+        file.writeText("# Task\n\n$currentTask\n\n# Transcript\n$transcript\n")
         return file
     }
 
@@ -253,14 +329,7 @@ class MainActivity : AppCompatActivity() {
         agentRunning = false
         binding.agentButton.isEnabled = true
         binding.stopButton.visibility = View.GONE
-
-        if (file != null) {
-            status("$message · ${file.name}")
-            toast("저장 완료: ${file.absolutePath}")
-        } else {
-            status(message)
-            toast(message)
-        }
+        status(if (file != null) "$message · ${file.name}" else message)
     }
 
     private fun stopAgent(reason: String) {
@@ -272,14 +341,381 @@ class MainActivity : AppCompatActivity() {
         if (transcript.isNotEmpty()) {
             val file = saveTranscript()
             status("에이전트 중지 · 부분 저장 ${file.name}")
-            toast("부분 저장: ${file.absolutePath}")
         } else {
             status("에이전트 중지 · $reason")
-            toast("에이전트 중지")
+        }
+        handlePendingBlocks()
+    }
+
+    // ---------- 파일/명령 적용 ----------
+
+    private fun manualPush() {
+        if (lastResponseText.isBlank()) {
+            toast("먼저 에이전트를 실행해 응답을 받아주세요.")
+            return
+        }
+        pendingFiles.clear()
+        pendingCmds.clear()
+        for (block in FileBlockParser.parseFiles(lastResponseText)) {
+            pendingFiles[block.path] = block
+        }
+        pendingCmds.addAll(FileBlockParser.parseCmds(lastResponseText))
+        if (pendingFiles.isEmpty() && pendingCmds.isEmpty()) {
+            toast("응답에서 파일/명령 블록을 찾지 못했습니다.")
+            return
+        }
+        handlePendingBlocks()
+    }
+
+    private fun handlePendingBlocks() {
+        val files = pendingFiles.values.toList()
+        val cmds = pendingCmds.toList()
+        if (files.isEmpty() && cmds.isEmpty()) return
+
+        val message = StringBuilder()
+        if (files.isNotEmpty()) {
+            message.append("파일 ${files.size}개를 ${settings.repoLabel()}에 push할까요?\n\n")
+            for (file in files) {
+                message.append("• ${file.path} (${file.content.length}자)\n")
+            }
+        }
+        if (cmds.isNotEmpty()) {
+            if (message.isNotEmpty()) message.append("\n")
+            message.append("Termux 명령 ${cmds.size}개:\n")
+            for (cmd in cmds) {
+                message.append("• ${cmd.command.lineSequence().firstOrNull() ?: ""}\n")
+            }
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("적용 확인")
+            .setMessage(message.toString().trim())
+            .setNegativeButton("취소") { _, _ ->
+                status("적용 취소됨")
+            }
+
+        if (files.isNotEmpty()) {
+            builder.setPositiveButton("push하고 빌드") { _, _ ->
+                if (ensureSettings()) pushFiles(files, thenBuild = true)
+            }
+            builder.setNeutralButton(if (cmds.isNotEmpty()) "명령만 실행" else "push만") { _, _ ->
+                if (cmds.isNotEmpty()) runPendingCmds(cmds)
+                else if (ensureSettings()) pushFiles(files, thenBuild = false)
+            }
+        } else {
+            builder.setPositiveButton("명령 실행") { _, _ ->
+                runPendingCmds(cmds)
+            }
+        }
+        builder.show()
+    }
+
+    private fun ensureSettings(): Boolean {
+        if (settings.isReady()) return true
+        toast("GitHub 설정을 먼저 입력하세요.")
+        showSettingsDialog()
+        return false
+    }
+
+    private fun pushFiles(files: List<FileBlockParser.FileBlock>, thenBuild: Boolean) {
+        val owner = settings.owner
+        val repo = settings.repo
+        val branch = settings.branch
+        val client = GitHubClient(settings.token)
+
+        status("push 시작 · $owner/$repo · 파일 ${files.size}개")
+        bg {
+            var lastCommitSha: String? = null
+            val errors = mutableListOf<String>()
+
+            files.forEachIndexed { index, file ->
+                status("push 중 ${index + 1}/${files.size} · ${file.path}")
+                val result = client.putFile(
+                    owner, repo, file.path,
+                    file.content.toByteArray(Charsets.UTF_8),
+                    "DSA: update ${file.path}",
+                    branch
+                )
+                if (result.ok) {
+                    if (result.commitSha != null) lastCommitSha = result.commitSha
+                } else {
+                    errors.add("${file.path}: ${result.error}")
+                }
+            }
+
+            ui {
+                if (errors.isNotEmpty()) {
+                    status("push 실패 ${errors.size}개")
+                    AlertDialog.Builder(this)
+                        .setTitle("push 실패")
+                        .setMessage(errors.joinToString("\n\n"))
+                        .setPositiveButton("확인", null)
+                        .show()
+                } else {
+                    status("push 완료 · 파일 ${files.size}개")
+                    toast("push 완료")
+                    if (thenBuild) pollBuild(lastCommitSha)
+                }
+            }
         }
     }
 
-    private fun runTermuxCommand(command: String) {
+    // ---------- 빌드 ----------
+
+    private fun checkBuildManually() {
+        if (!ensureSettings()) return
+        val client = GitHubClient(settings.token)
+        status("빌드 상태 확인 중")
+        bg {
+            val run = client.latestRun(settings.owner, settings.repo, settings.branch)
+            ui {
+                if (run == null) {
+                    status("빌드 기록 없음")
+                    toast("빌드 기록이 없습니다. 먼저 push하세요.")
+                } else if (run.status != "completed") {
+                    status("빌드 진행 중 · ${run.status}")
+                    pollBuild(run.headSha)
+                } else if (run.conclusion == "success") {
+                    status("빌드 성공 · APK 받는 중")
+                    downloadAndInstall(run.id)
+                } else {
+                    status("빌드 실패 · ${run.conclusion}")
+                    handleBuildFailure(run.id)
+                }
+            }
+        }
+    }
+
+    private fun pollBuild(commitSha: String?) {
+        if (pollingBuild) {
+            toast("이미 빌드를 확인 중입니다.")
+            return
+        }
+        pollingBuild = true
+        val client = GitHubClient(settings.token)
+        status("빌드 시작 대기 중")
+
+        bg {
+            var finished = false
+            for (attempt in 0 until 48) {
+                Thread.sleep(if (attempt == 0) 10000 else 15000)
+                if (!pollingBuild) break
+
+                val run = client.latestRun(settings.owner, settings.repo, settings.branch)
+                if (run == null) {
+                    status("빌드 기록 대기 · ${attempt + 1}")
+                    continue
+                }
+                if (commitSha != null && !run.headSha.startsWith(commitSha.take(7)) && attempt < 8) {
+                    status("새 빌드 시작 대기 · ${attempt + 1}")
+                    continue
+                }
+
+                status("빌드 ${run.status} · ${run.htmlUrl}")
+                if (run.status == "completed") {
+                    finished = true
+                    pollingBuild = false
+                    ui {
+                        if (run.conclusion == "success") {
+                            status("빌드 성공 · APK 받는 중")
+                            toast("빌드 성공")
+                            downloadAndInstall(run.id)
+                        } else {
+                            status("빌드 실패 · ${run.conclusion}")
+                            handleBuildFailure(run.id)
+                        }
+                    }
+                    break
+                }
+            }
+            if (!finished && pollingBuild) {
+                pollingBuild = false
+                status("빌드 확인 시간 초과 · 빌드·APK 버튼으로 다시 확인하세요")
+            }
+        }
+    }
+
+    private fun downloadAndInstall(runId: Long) {
+        val client = GitHubClient(settings.token)
+        bg {
+            val artifacts = client.listArtifacts(settings.owner, settings.repo, runId)
+            val artifact = artifacts.firstOrNull { it.name.contains("debug", true) }
+                ?: artifacts.firstOrNull()
+            if (artifact == null) {
+                ui {
+                    status("아티팩트 없음")
+                    toast("빌드 아티팩트를 찾지 못했습니다.")
+                }
+                return@bg
+            }
+
+            val dir = File(getExternalFilesDir(null), "downloads").apply { mkdirs() }
+            val zipFile = File(dir, "artifact_$runId.zip")
+            status("APK 다운로드 중 · ${artifact.name}")
+            if (!client.downloadToFile(artifact.archiveDownloadUrl, zipFile)) {
+                ui {
+                    status("APK 다운로드 실패")
+                    toast("APK 다운로드에 실패했습니다.")
+                }
+                return@bg
+            }
+
+            val apk = extractApkFromZip(zipFile, dir)
+            ui {
+                if (apk == null) {
+                    status("APK 추출 실패")
+                    toast("아티팩트에서 APK를 찾지 못했습니다.")
+                } else {
+                    status("APK 준비 완료 · ${apk.name} (${apk.length()} bytes)")
+                    AlertDialog.Builder(this)
+                        .setTitle("설치할까요?")
+                        .setMessage("${apk.name}\n${apk.length()} bytes\n${apk.absolutePath}")
+                        .setPositiveButton("설치") { _, _ -> installApk(apk) }
+                        .setNegativeButton("나중에", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun handleBuildFailure(runId: Long) {
+        val client = GitHubClient(settings.token)
+        bg {
+            val dir = File(getExternalFilesDir(null), "downloads").apply { mkdirs() }
+            val zipFile = File(dir, "logs_$runId.zip")
+            val tail = if (client.downloadRunLogs(settings.owner, settings.repo, runId, zipFile)) {
+                extractLogTail(zipFile)
+            } else {
+                "(로그를 받지 못했습니다)"
+            }
+
+            ui {
+                val scroll = ScrollView(this)
+                val textView = TextView(this).apply {
+                    text = tail.takeLast(2000)
+                    textSize = 11f
+                    val pad = (16 * resources.displayMetrics.density).toInt()
+                    setPadding(pad, pad, pad, pad)
+                }
+                scroll.addView(textView)
+
+                AlertDialog.Builder(this)
+                    .setTitle("빌드 실패")
+                    .setView(scroll)
+                    .setPositiveButton("DeepSeek 수정 요청") { _, _ ->
+                        requestFix(tail)
+                    }
+                    .setNegativeButton("닫기", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun requestFix(logTail: String) {
+        buildFixAttempts++
+        if (buildFixAttempts > MAX_FIX_ATTEMPTS) {
+            toast("자동 수정 시도 한도(${MAX_FIX_ATTEMPTS}회)를 넘었습니다.")
+            status("자동 수정 중단 · 직접 확인 필요")
+            return
+        }
+
+        val instruction = """
+            GitHub Actions 빌드가 실패했어. 아래 오류 로그를 보고 원인을 고쳐줘.
+            수정된 파일은 전체 내용으로 출력해.
+
+            오류 로그:
+            ${logTail.takeLast(6000)}
+        """.trimIndent()
+
+        status("DeepSeek에 수정 요청 · ${buildFixAttempts}/$MAX_FIX_ATTEMPTS")
+        startAgent(instruction)
+    }
+
+    private fun extractApkFromZip(zipFile: File, outDir: File): File? {
+        return try {
+            ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name.endsWith(".apk")) {
+                        val out = File(outDir, File(entry.name).name)
+                        out.outputStream().use { zis.copyTo(it) }
+                        return out
+                    }
+                    entry = zis.nextEntry
+                }
+                null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "extract apk failed", e)
+            null
+        }
+    }
+
+    private fun extractLogTail(zipFile: File, maxChars: Int = 8000): String {
+        return try {
+            val entries = mutableListOf<Pair<String, String>>()
+            ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name.endsWith(".txt")) {
+                        val text = zis.readBytes().toString(Charsets.UTF_8)
+                        entries.add(entry.name to text)
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+            val buildEntries = entries.filter { it.first.contains("build", true) }
+            val chosen = if (buildEntries.isNotEmpty()) buildEntries else entries
+            val combined = chosen.joinToString("\n") { it.second }
+            if (combined.length > maxChars) combined.takeLast(maxChars) else combined
+        } catch (e: Exception) {
+            Log.e(TAG, "extract log failed", e)
+            "(로그 읽기 실패: ${e.message})"
+        }
+    }
+
+    private fun installApk(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast("설치 화면 열기 실패: ${e.message}")
+            status("설치 실패 · ${file.absolutePath}")
+        }
+    }
+
+    // ---------- Termux 명령 ----------
+
+    private fun runPendingCmds(cmds: List<FileBlockParser.CmdBlock>) {
+        val script = cmds.joinToString("\n") { it.command }
+        runTermuxCommand(script) { exitCode, output ->
+            val shown = if (output.isBlank()) "(출력 없음)" else output.takeLast(3000)
+            val scroll = ScrollView(this)
+            val textView = TextView(this).apply {
+                text = "exit $exitCode\n\n$shown"
+                textSize = 12f
+                val pad = (16 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad, pad, pad)
+            }
+            scroll.addView(textView)
+
+            AlertDialog.Builder(this)
+                .setTitle("Termux 실행 결과")
+                .setView(scroll)
+                .setPositiveButton("결과를 DeepSeek에 보내기") { _, _ ->
+                    val prompt = "Termux 명령 실행 결과야. exit $exitCode\n\n${output.takeLast(4000)}\n\n이어서 진행해줘. 끝나면 마지막 줄에 DONE 이라고 써."
+                    submitPrompt(prompt)
+                }
+                .setNegativeButton("닫기", null)
+                .show()
+        }
+    }
+
+    private fun runTermuxCommand(command: String, onDone: (Int, String) -> Unit) {
         if (!TermuxBridge.isInstalled(this)) {
             toast("Termux 앱이 설치되어 있지 않습니다.")
             status("Termux 브리지 사용 불가")
@@ -288,35 +724,146 @@ class MainActivity : AppCompatActivity() {
 
         if (TermuxBridge.run(this, command)) {
             status("Termux 명령 전송됨")
-            uiHandler.postDelayed({ pollTermuxResult(0) }, 700)
+            uiHandler.postDelayed({ pollTermuxResult(0, onDone) }, 700)
         } else {
             status("Termux 명령 전송 실패")
-            toast("Termux 브리지 실행에 실패했습니다.")
+            toast("Termux 브리지 실행에 실패했습니다. allow-external-apps 설정을 확인하세요.")
         }
     }
 
-    private fun pollTermuxResult(attempt: Int) {
-        if (attempt >= 30) {
+    private fun pollTermuxResult(attempt: Int, onDone: (Int, String) -> Unit) {
+        if (attempt >= 120) {
             status("Termux 응답 시간 초과")
+            onDone(-1, "시간 초과")
             return
         }
 
         val exitCode = TermuxBridge.readExitCode(this)
         if (exitCode == null) {
             status("Termux 실행 대기 · ${attempt + 1}s")
-            uiHandler.postDelayed({ pollTermuxResult(attempt + 1) }, 1000)
+            uiHandler.postDelayed({ pollTermuxResult(attempt + 1, onDone) }, 1000)
             return
         }
 
         val output = TermuxBridge.readOutput(this).trim()
         status("Termux 종료 코드: $exitCode")
+        onDone(exitCode, output)
+    }
 
-        if (output.isNotBlank()) {
-            toast(output.take(400))
-        } else {
-            toast("Termux 완료 · exit $exitCode")
+    // ---------- 설정 / 새 앱 ----------
+
+    private fun showSettingsDialog() {
+        val tokenInput = dialogEdit("GitHub 토큰 (repo 권한)", settings.token, password = true)
+        val ownerInput = dialogEdit("Owner (예: mdkdw1-ui)", settings.owner)
+        val repoInput = dialogEdit("Repo (예: mydeepseek)", settings.repo)
+        val branchInput = dialogEdit("Branch", settings.branch)
+
+        val form = dialogForm(
+            dialogLabel("GitHub 토큰"), tokenInput,
+            dialogLabel("Owner"), ownerInput,
+            dialogLabel("Repo"), repoInput,
+            dialogLabel("Branch"), branchInput,
+            dialogLabel("토큰은 앱 전용 저장소에 보관됩니다. 새 앱 만들기는 저장소 생성 권한이 있는 토큰이 필요합니다.")
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("GitHub 설정")
+            .setView(form)
+            .setPositiveButton("저장") { _, _ ->
+                settings.token = tokenInput.text.toString()
+                settings.owner = ownerInput.text.toString()
+                settings.repo = repoInput.text.toString()
+                settings.branch = branchInput.text.toString()
+                status("설정 저장됨 · ${settings.repoLabel()} · 토큰 확인 중")
+                val client = GitHubClient(settings.token)
+                bg {
+                    val login = client.validateToken()
+                    ui {
+                        if (login != null) {
+                            status("토큰 확인 완료 · $login · ${settings.repoLabel()}")
+                            toast("GitHub 연결 확인: $login")
+                        } else {
+                            status("토큰 확인 실패 · 권한/값을 확인하세요")
+                            toast("토큰 확인 실패")
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun showNewAppDialog() {
+        if (settings.token.isBlank() || settings.owner.isBlank()) {
+            toast("먼저 설정에서 토큰과 Owner를 입력하세요.")
+            showSettingsDialog()
+            return
+        }
+
+        val appNameInput = dialogEdit("앱 이름 (예: 메모장)", "")
+        val repoNameInput = dialogEdit("저장소 이름 (영문, 예: mymemo)", "")
+        val form = dialogForm(
+            dialogLabel("앱 이름"), appNameInput,
+            dialogLabel("저장소 이름"), repoNameInput,
+            dialogLabel("공개 저장소로 만들고 기본 템플릿을 push한 뒤 빌드합니다.")
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("새 앱 만들기")
+            .setView(form)
+            .setPositiveButton("만들기") { _, _ ->
+                val appName = appNameInput.text.toString().trim()
+                val repoName = ProjectTemplate.sanitizeRepoName(repoNameInput.text.toString())
+                if (appName.isBlank() || repoName.isBlank()) {
+                    toast("앱 이름과 저장소 이름을 입력하세요.")
+                    return@setPositiveButton
+                }
+                createNewApp(appName, repoName)
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun createNewApp(appName: String, repoName: String) {
+        val client = GitHubClient(settings.token)
+        val owner = settings.owner
+        status("저장소 생성 중 · $owner/$repoName")
+
+        bg {
+            if (client.repoExists(owner, repoName)) {
+                ui {
+                    status("이미 있는 저장소 · $owner/$repoName")
+                    toast("이미 있는 저장소입니다. 설정에서 Repo를 바꿔 사용하세요.")
+                }
+                return@bg
+            }
+
+            val created = client.createRepo(repoName, isPrivate = false, description = "$appName (DSA Native)")
+            if (!created) {
+                ui {
+                    status("저장소 생성 실패 · 토큰 권한 확인")
+                    toast("저장소 생성 실패. 토큰 권한을 확인하세요.")
+                }
+                return@bg
+            }
+
+            ui {
+                settings.repo = repoName
+                val files = ProjectTemplate.files(appName, repoName)
+                AlertDialog.Builder(this)
+                    .setTitle("템플릿 push 확인")
+                    .setMessage("$owner/$repoName 에 기본 파일 ${files.size}개를 push하고 빌드할까요?")
+                    .setPositiveButton("push하고 빌드") { _, _ ->
+                        pushFiles(files, thenBuild = true)
+                        toast("빌드 후 작업 지시를 입력하고 에이전트를 실행하세요.")
+                    }
+                    .setNegativeButton("취소", null)
+                    .show()
+            }
         }
     }
+
+    // ---------- DeepSeek 웹 조작 ----------
 
     private fun sendPrompt() {
         val prompt = binding.promptInput.text?.toString()?.trim().orEmpty()
@@ -470,12 +1017,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- 공통 ----------
+
+    private fun bg(block: () -> Unit) {
+        Thread {
+            try {
+                block()
+            } catch (e: Exception) {
+                Log.e(TAG, "background failed", e)
+                ui { status("작업 실패: ${e.message}") }
+            }
+        }.start()
+    }
+
+    private fun ui(block: () -> Unit) {
+        runOnUiThread { block() }
+    }
+
     private fun status(message: String) {
-        binding.statusText.text = message
+        uiHandler.post { binding.statusText.text = message }
     }
 
     private fun toast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        uiHandler.post {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun dialogLabel(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            textSize = 13f
+        }
+    }
+
+    private fun dialogEdit(hint: String, value: String, password: Boolean = false): EditText {
+        return EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            setSingleLine(true)
+            if (password) {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+        }
+    }
+
+    private fun dialogForm(vararg views: View): LinearLayout {
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            views.forEach { addView(it) }
+        }
     }
 
     override fun onPause() {
@@ -490,6 +1083,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         agentRunning = false
+        pollingBuild = false
         uiHandler.removeCallbacksAndMessages(null)
         binding.webView.destroy()
         super.onDestroy()
