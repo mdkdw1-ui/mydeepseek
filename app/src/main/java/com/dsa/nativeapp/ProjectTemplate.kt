@@ -50,6 +50,26 @@ object ProjectTemplate {
         )
     }
 
+    /**
+     * 기존 저장소에 빌드 자동화가 없을 때 자동으로 채워 넣는 파일들.
+     * 워크플로가 있어야 push할 때마다 Actions 빌드가 돕니다.
+     */
+    fun scaffoldFiles(repoName: String): List<FileBlockParser.FileBlock> {
+        fun block(path: String, content: String): FileBlockParser.FileBlock {
+            return FileBlockParser.FileBlock(
+                path,
+                content.replace("__REPO_NAME__", repoName)
+            )
+        }
+        return listOf(
+            block("settings.gradle.kts", SETTINGS_GRADLE),
+            block("build.gradle.kts", ROOT_BUILD_GRADLE),
+            block("gradle.properties", GRADLE_PROPERTIES),
+            block(".gitignore", GITIGNORE),
+            block(".github/workflows/android.yml", WORKFLOW)
+        )
+    }
+
     private val SETTINGS_GRADLE = """
         pluginManagement {
             repositories {
