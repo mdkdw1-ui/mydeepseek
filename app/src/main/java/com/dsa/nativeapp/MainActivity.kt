@@ -592,24 +592,21 @@ class MainActivity : AppCompatActivity() {
 
         status("push 시작 · $owner/$repo · 파일 ${files.size}개")
         bg {
-            var lastCommitSha: String? = null
+            // 커밋 하나로 묶어 push해 Actions 빌드가 마지막 1개만 돌게 합니다.
+            val result = client.putFiles(
+                owner, repo, branch,
+                files.map { it.path to it.content.toByteArray(Charsets.UTF_8) },
+                "DSA: update ${files.size} files"
+            )
+            val lastCommitSha = result.commitSha
             val errors = mutableListOf<String>()
-
-            files.forEachIndexed { index, file ->
-                status("push 중 ${index + 1}/${files.size} · ${file.path}")
-                val result = client.putFile(
-                    owner, repo, file.path,
-                    file.content.toByteArray(Charsets.UTF_8),
-                    "DSA: update ${file.path}",
-                    branch
-                )
-                if (result.ok) {
-                    if (result.commitSha != null) lastCommitSha = result.commitSha
-                    AppLog.log("push OK · ${file.path} · ${result.commitSha?.take(7) ?: ""}")
-                } else {
-                    errors.add("${file.path}: ${result.error}")
-                    AppLog.log("push 실패 · ${file.path}: ${result.error}")
+            if (result.ok) {
+                for (file in files) {
+                    AppLog.log("push OK · ${file.path} · ${lastCommitSha?.take(7) ?: ""}")
                 }
+            } else {
+                errors.add(result.error ?: "push 실패")
+                AppLog.log("push 실패: ${result.error}")
             }
 
             ui {
