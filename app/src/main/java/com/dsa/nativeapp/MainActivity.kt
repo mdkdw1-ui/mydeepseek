@@ -374,7 +374,10 @@ class MainActivity : AppCompatActivity() {
                 val result = JSONObject(decoded)
                 val text = result.optString("text").trim()
                 val generating = result.optBoolean("generating")
-                val isNew = text.isNotBlank() && text != baselineText
+                val looksLikePrompt = text.contains("versionCode를 현재보다") ||
+                    text.contains("===FILE: 저장소")
+                val isNew = text.isNotBlank() && text != baselineText &&
+                    !looksLikePrompt
 
                 if (result.optBoolean("limitHit") && currentProvider == "deepseek") {
                     settings.deepseekLimitedDate = today()
@@ -1376,7 +1379,7 @@ class MainActivity : AppCompatActivity() {
                   document.querySelectorAll('button, [role="button"]')
                 );
                 const byLabel = all.find(function(el) {
-                  return /send|发送|전송/i.test(labelOf(el))
+                  return /send|发送|전송|보내기/i.test(labelOf(el))
                     && !el.disabled
                     && el.getAttribute('aria-disabled') !== 'true';
                 });
