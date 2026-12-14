@@ -799,9 +799,17 @@ class MainActivity : AppCompatActivity() {
                         if (startAt >= 0) {
                             val indent = curLines[startAt]
                                 .takeWhile { it == ' ' || it == '\t' }
-                            val replaceLines = replace.lines().map { line ->
+                            // 상대 들여쓰기를 유지합니다. 줄마다 trim하면
+                            // 중첩 블록 구조가 깨집니다.
+                            val rawLines = replace.lines()
+                            val minIndent = rawLines
+                                .filter { it.isNotBlank() }
+                                .minOfOrNull { line ->
+                                    line.takeWhile { it == ' ' }.length
+                                } ?: 0
+                            val replaceLines = rawLines.map { line ->
                                 if (line.isBlank()) line
-                                else indent + line.trim()
+                                else indent + line.drop(minIndent)
                             }
                             repeat(findLines.size) { curLines.removeAt(startAt) }
                             curLines.addAll(startAt, replaceLines)
