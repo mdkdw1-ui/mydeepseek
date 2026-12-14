@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private var agentInstruction = ""
     private val transcript = StringBuilder()
     private var lastResponseText = ""
+    private var sourceContext = ""
 
     // 응답에서 추출한 파일/명령
     private val pendingFiles = LinkedHashMap<String, FileBlockParser.FileBlock>()
@@ -282,7 +283,16 @@ class MainActivity : AppCompatActivity() {
         AppLog.log("에이전트 시작 · 지시: ${task.take(100)}")
         status("에이전트 시작 · ${providerLabel(currentProvider)}")
         if (currentProvider == "deepseek") forceDeepThink(showToast = false)
-        uiHandler.postDelayed({ sendAgentTurn() }, 400)
+        status("현재 소스 가져오는 중")
+        Thread {
+            sourceContext = if (settings.token.isNotBlank()) {
+                GitHubClient(settings.token).fetchSourceContext(
+                    settings.owner, settings.repo, settings.branch
+                )
+            } else ""
+            AppLog.log("현재 소스 ${sourceContext.length}자 확보")
+            uiHandler.post { if (agentRunning) sendAgentTurn() }
+        }.start()
     }
 
     private fun formatRules(): String {
@@ -293,10 +303,7 @@ class MainActivity : AppCompatActivity() {
             파일 전체 내용
             ===END===
             2. 수정하는 파일도 일부가 아닌 전체 내용을 출력해. 생략 표시를 쓰지 마.
-            3. Termux에서 실행할 명령이 필요하면 아래 형식으로 출력해.
-            ===CMD===
-            명령어
-            ===END===
+            3. CMD 블록은 쓰지 마. 저장소 탐색이나 파일 확인을 위한 명령도 금지야. 현재 소스 파일 전체가 아래에 이미 제공되니, 그걸 보고 수정된 파일을 ===FILE:=== 형식으로 바로 출력해.
             4. 설명은 한국어로 짧게 써.
             5. 앱 코드를 수정했으면 app/build.gradle.kts의 versionName을 0.01 올리고(예: 1.00 -> 1.01) versionCode도 1 올려서, 그 파일 전체를 함께 출력해.
             6. 화면 아래쪽 버튼이 시스템 내비게이션 바와 겹치지 않게, 루트 뷰에 WindowInsets(systemBars + ime) 여백을 적용해.
@@ -324,6 +331,9 @@ class MainActivity : AppCompatActivity() {
             지금까지 받은 파일: $files
             직전 답변 요약: ${if (lastSummary.isEmpty()) "없음" else lastSummary}
             이미 받은 파일은 다시 출력하지 말고, 남은 작업만 출력해줘.
+
+            [현재 소스 파일들]
+            ${sourceContext.ifEmpty { "(가져오지 못함)" }}
         """.trimIndent()
     }
 
@@ -349,6 +359,9 @@ class MainActivity : AppCompatActivity() {
             $agentInstruction
 
             ${formatRules()}
+
+            [현재 소스 파일들]
+            ${sourceContext.ifEmpty { "(가져오지 못함)" }}
             """.trimIndent()
         } else {
             """
@@ -505,9 +518,10 @@ class MainActivity : AppCompatActivity() {
             .any { agentInstruction.contains(it) } &&
             !listOf("해줘", "수정", "추가", "고쳐", "만들어")
                 .any { agentInstruction.contains(it) }
-        if (done && pendingFiles.isEmpty() && pendingCmds.isEmpty() &&
-            agentTurn < MAX_AGENT_TURNS && !questionOnly
+        if (pendingFiles.isEmpty() && agentTurn < MAX_AGENT_TURNS &&
+            !questionOnly && (done || pendingCmds.isNotEmpty())
         ) {
+            pendingCmds.clear()
             correctionNeeded = true
             AppLog.log("파일이 없어 형식 교정을 요청합니다")
             status("파일 형식 재요청 · ${agentTurn}/$MAX_AGENT_TURNS")
