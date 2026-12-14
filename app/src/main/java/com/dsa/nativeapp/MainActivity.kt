@@ -499,7 +499,18 @@ class MainActivity : AppCompatActivity() {
         transcript.append("\n\n## Turn ").append(agentTurn).append("\n\n").append(text)
 
         for (block in FileBlockParser.parseFiles(text)) {
-            pendingFiles[block.path] = block
+            val prev = pendingFiles[block.path]
+            // 여러 턴에 걸쳐 같은 파일의 PATCH가 오면 덮어쓰지 말고 이어 붙여 모두 적용합니다.
+            if (prev != null &&
+                prev.content.startsWith(FileBlockParser.PATCH_MARKER) &&
+                block.content.startsWith(FileBlockParser.PATCH_MARKER)
+            ) {
+                pendingFiles[block.path] = FileBlockParser.FileBlock(
+                    block.path, prev.content + "\u0001" + block.content
+                )
+            } else {
+                pendingFiles[block.path] = block
+            }
         }
         pendingCmds.addAll(FileBlockParser.parseCmds(text))
 
@@ -709,48 +720,88 @@ class MainActivity : AppCompatActivity() {
         bg {
             // PATCH 블록은 현재 파일에 적용해 전체 내용으로 바꿉니다.
             val resolved = mutableListOf<FileBlockParser.FileBlock>()
+            // 적용하지 못한 PATCH는 조용히 사라지지 않게 사용자에게 보여 줍니다.
+            val patchErrors = mutableListOf<String>()
             for (file in files) {
                 if (!file.content.startsWith(FileBlockParser.PATCH_MARKER)) {
                     resolved.add(file)
                     continue
                 }
-                var current = client.fetchFileContent(owner, repo, file.path, branch)
-                if (current == null) {
+                val fetched = client.fetchFileContent(owner, repo, file.path, branch)
+                if (fetched == null) {
                     AppLog.log("PATCH 실패 · 현재 파일 없음 · ${file.path}")
+                    patchErrors.add("${file.path} · 저장소에서 파일을 찾지 못함")
                     continue
                 }
+                // \r\n 차이로 찾기가 실패하지 않도록 LF로 맞춰 비교합니다.
+                val keepCrlf = fetched.contains("\r\n")
+                var current = if (keepCrlf) fetched.replace("\r\n", "\n") else fetched
                 var applied = 0
+                var missing = 0
                 for (part in file.content.split("\u0001")) {
                     val body = part.removePrefix(FileBlockParser.PATCH_MARKER)
                     val sep = body.indexOf("\u0000")
                     if (sep < 0) continue
-                    val find = body.substring(0, sep)
-                    val replace = body.substring(sep + 1)
-                    if (current!!.contains(find)) {
+                    val find = body.substring(0, sep).replace("\r\n", "\n")
+                    val replace = body.substring(sep + 1).replace("\r\n", "\n")
+                    if (find.isBlank()) continue
+                    if (current.contains(find)) {
                         current = current.replaceFirst(find, replace)
                         applied++
                     } else {
-                        AppLog.log("PATCH 찾기 실패 · ${file.path}")
+                        missing++
+                        AppLog.log(
+                            "PATCH 찾기 실패 · ${file.path} · " +
+                                (find.lineSequence().firstOrNull()?.take(60) ?: "")
+                        )
                     }
                 }
+                if (missing > 0) {
+                    patchErrors.add("${file.path} · ${missing}곳 찾기 실패")
+                }
                 if (applied > 0) {
-                    AppLog.log("PATCH 적용 · ${file.path} · ${applied}곳")
-                    resolved.add(
-                        FileBlockParser.FileBlock(file.path, current!!)
+                    AppLog.log(
+                        "PATCH 적용 · ${file.path} · ${applied}곳" +
+                            if (missing > 0) " · 실패 ${missing}곳" else ""
                     )
+                    resolved.add(
+                        FileBlockParser.FileBlock(
+                            file.path,
+                            if (keepCrlf) current.replace("\n", "\r\n") else current
+                        )
+                    )
+                } else {
+                    AppLog.log("PATCH 적용 0곳 · ${file.path}")
                 }
             }
-            val files = resolved
+            // 적용된 파일이 하나도 없으면 빈 커밋을 올리지 않고 바로 중단합니다.
+            if (resolved.isEmpty()) {
+                AppLog.log("push 중단 · 적용할 파일 없음")
+                ui {
+                    status("push 실패 · 적용할 파일 없음")
+                    AlertDialog.Builder(this)
+                        .setTitle("push 실패")
+                        .setMessage(
+                            "PATCH를 하나도 적용하지 못해 push하지 않았습니다.\n\n" +
+                                (if (patchErrors.isEmpty()) "적용할 파일이 없습니다"
+                                else patchErrors.joinToString("\n"))
+                        )
+                        .setPositiveButton("확인", null)
+                        .show()
+                }
+                return@bg
+            }
+            val appliedFiles = resolved
             // 커밋 하나로 묶어 push해 Actions 빌드가 마지막 1개만 돌게 합니다.
             val result = client.putFiles(
                 owner, repo, branch,
-                files.map { it.path to it.content.toByteArray(Charsets.UTF_8) },
-                "DSA: update ${files.size} files"
+                appliedFiles.map { it.path to it.content.toByteArray(Charsets.UTF_8) },
+                "DSA: update ${appliedFiles.size} files"
             )
             val lastCommitSha = result.commitSha
             val errors = mutableListOf<String>()
             if (result.ok) {
-                for (file in files) {
+                for (file in appliedFiles) {
                     AppLog.log("push OK · ${file.path} · ${lastCommitSha?.take(7) ?: ""}")
                 }
             } else {
@@ -763,12 +814,25 @@ class MainActivity : AppCompatActivity() {
                     status("push 실패 ${errors.size}개")
                     AlertDialog.Builder(this)
                         .setTitle("push 실패")
-                        .setMessage(errors.joinToString("\n\n"))
+                        .setMessage((errors + patchErrors).joinToString("\n\n"))
                         .setPositiveButton("확인", null)
                         .show()
                 } else {
-                    status("push 완료 · 파일 ${files.size}개")
+                    status(
+                        "push 완료 · 파일 ${appliedFiles.size}개" +
+                            if (patchErrors.isNotEmpty()) " · PATCH 미적용 ${patchErrors.size}개" else ""
+                    )
                     toast("push 완료")
+                    if (patchErrors.isNotEmpty()) {
+                        AlertDialog.Builder(this)
+                            .setTitle("일부 PATCH 미적용")
+                            .setMessage(
+                                "push는 끝났지만 아래 PATCH는 적용되지 않았습니다.\n\n" +
+                                    patchErrors.joinToString("\n")
+                            )
+                            .setPositiveButton("확인", null)
+                            .show()
+                    }
                     onDone?.invoke()
                     if (thenBuild) pollBuild(lastCommitSha)
                 }

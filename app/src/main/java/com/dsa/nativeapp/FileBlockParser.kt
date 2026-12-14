@@ -44,22 +44,23 @@ object FileBlockParser {
     // ---바꾸기---
     // 새 코드
     // ===END===
-    private val PATCH_START_REGEX = Regex("""===\\s*PATCH\\s*:\\s*(.+?)\\s*===""")
+    private val PATCH_START_REGEX = Regex("""===\s*PATCH\s*:\s*(.+?)\s*===""")
     const val PATCH_MARKER = "\u0000PATCH\u0000"
 
     fun parseFiles(text: String): List<FileBlock> {
         val result = mutableListOf<FileBlock>()
         val patchStarts = PATCH_START_REGEX.findAll(text).toList()
-        for ((index, match) in patchStarts.withIndex()) {
+        val fileStarts = FILE_START_REGEX.findAll(text).toList()
+        // PATCH와 FILE 블록이 한 응답에 섞여도 서로 내용을 침범하지 않도록
+        // 다음 블록(PATCH 또는 FILE) 시작 위치 중 가장 가까운 곳에서 끊습니다.
+        val blockStarts = (patchStarts.map { it.range.first } + fileStarts.map { it.range.first })
+            .sorted()
+        for (match in patchStarts) {
             val rawPath = match.groupValues[1].trim().trim('`', '"', '\'')
             val pathCandidate = PATH_REGEX.find(rawPath)?.value ?: rawPath
             val path = normalizePath(pathCandidate) ?: continue
             val contentStart = match.range.last + 1
-            val contentEnd = if (index + 1 < patchStarts.size) {
-                patchStarts[index + 1].range.first
-            } else {
-                text.length
-            }
+            val contentEnd = blockContentEnd(text, blockStarts, contentStart)
             var body = text.substring(contentStart, contentEnd)
             END_REGEX.find(body)?.let { end ->
                 body = body.substring(0, end.range.first)
@@ -81,17 +82,12 @@ object FileBlockParser {
             )
         }
         // END 표시가 빠져도 다음 FILE 표시까지를 내용으로 봅니다.
-        val starts = FILE_START_REGEX.findAll(text).toList()
-        for ((index, match) in starts.withIndex()) {
+        for (match in fileStarts) {
             val rawPath = match.groupValues[1].trim().trim('`', '"', '\'')
             val pathCandidate = PATH_REGEX.find(rawPath)?.value ?: rawPath
             val path = normalizePath(pathCandidate) ?: continue
             val contentStart = match.range.last + 1
-            val contentEnd = if (index + 1 < starts.size) {
-                starts[index + 1].range.first
-            } else {
-                text.length
-            }
+            val contentEnd = blockContentEnd(text, blockStarts, contentStart)
             var content = text.substring(contentStart, contentEnd)
             END_REGEX.find(content)?.let { end ->
                 content = content.substring(0, end.range.first)
@@ -122,6 +118,14 @@ object FileBlockParser {
             }
         }
         return byPath.values.toList()
+    }
+
+    /** 블록 내용은 다음 블록(PATCH/FILE) 시작 직전까지입니다. */
+    private fun blockContentEnd(text: String, blockStarts: List<Int>, contentStart: Int): Int {
+        for (start in blockStarts) {
+            if (start >= contentStart) return start
+        }
+        return text.length
     }
 
     /**
