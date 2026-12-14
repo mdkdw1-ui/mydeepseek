@@ -1832,9 +1832,25 @@ class MainActivity : AppCompatActivity() {
               return other !== el && other.contains(el);
             });
           });
-          const text = nodes.length
+          let text = nodes.length
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
+          const bodyText = (document.body ? document.body.innerText : '') || '';
+          if (!text && bodyText) {
+            // ChatGPT 모바일 웹처럼 응답 블록 셀렉터가 안 맞는 경우,
+            // 프롬프트 규칙 끝부분 뒤부터를 답변으로 봅니다.
+            const marker = '바꾸지 마.';
+            const idx = bodyText.lastIndexOf(marker);
+            if (idx >= 0) {
+              text = bodyText.slice(idx + marker.length);
+              const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기'];
+              for (const footer of footers) {
+                const cut = text.indexOf(footer);
+                if (cut >= 0) text = text.slice(0, cut);
+              }
+              text = text.trim();
+            }
+          }
 
           const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
           const generating = buttons.some(function(button) {
