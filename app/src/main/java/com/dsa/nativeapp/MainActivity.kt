@@ -1346,11 +1346,13 @@ class MainActivity : AppCompatActivity() {
 
         val startIndex = PROVIDERS.indexOf(agentStartProvider).coerceAtLeast(0)
         val rotated = PROVIDERS.drop(startIndex) + PROVIDERS.take(startIndex)
-        val rotation = if (settings.deepseekLimitedDate == today()) {
-            rotated.filter { it != "deepseek" }
-        } else {
-            rotated
+        // Perplexity는 쿼리 1,850자 제한이라 소스 든 프롬프트를 못 받습니다.
+        // 자동 순환에서는 빼고, 수동 선택했을 때만 씁니다.
+        var rotation = rotated.filter { it != "perplexity" }
+        if (settings.deepseekLimitedDate == today()) {
+            rotation = rotation.filter { it != "deepseek" }
         }
+        if (rotation.isEmpty()) rotation = listOf("gemini")
         return rotation[turn % rotation.size]
     }
 
