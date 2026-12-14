@@ -766,8 +766,43 @@ class MainActivity : AppCompatActivity() {
                         current = current.replaceFirst(find, replace)
                         applied++
                     } else {
-                        AppLog.log("PATCH 찾기 실패 · ${file.path}")
-                        patchFailed++
+                        // 웹 화면에서 복사되며 들여쓰기가 사라질 수 있어,
+                        // 줄 앞뒤 공백을 무시하고 줄 단위로 다시 찾습니다.
+                        val curLines = current!!.lines().toMutableList()
+                        val findLines = find.lines()
+                            .map { it.trim() }.filter { it.isNotEmpty() }
+                        var startAt = -1
+                        if (findLines.isNotEmpty()) {
+                            for (i in 0..curLines.size - findLines.size) {
+                                var ok = true
+                                for (j in findLines.indices) {
+                                    if (curLines[i + j].trim() != findLines[j]) {
+                                        ok = false
+                                        break
+                                    }
+                                }
+                                if (ok) {
+                                    startAt = i
+                                    break
+                                }
+                            }
+                        }
+                        if (startAt >= 0) {
+                            val indent = curLines[startAt]
+                                .takeWhile { it == ' ' || it == '\t' }
+                            val replaceLines = replace.lines().map { line ->
+                                if (line.isBlank()) line
+                                else indent + line.trim()
+                            }
+                            repeat(findLines.size) { curLines.removeAt(startAt) }
+                            curLines.addAll(startAt, replaceLines)
+                            current = curLines.joinToString("\n")
+                            applied++
+                            AppLog.log("PATCH 공백 무시 적용 · ${file.path}")
+                        } else {
+                            AppLog.log("PATCH 찾기 실패 · ${file.path}")
+                            patchFailed++
+                        }
                     }
                 }
                 if (applied > 0) {
