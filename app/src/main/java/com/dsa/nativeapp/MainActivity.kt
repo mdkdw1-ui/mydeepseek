@@ -339,6 +339,10 @@ class MainActivity : AppCompatActivity() {
         )
         switchProvider(provider) {
             if (currentProvider == "deepseek") forceDeepThink(showToast = false)
+            if (currentProvider == "gemini") {
+                dismissGeminiDialogs()
+                uiHandler.postDelayed({ dismissGeminiDialogs() }, 1200)
+            }
             // 전송 전 마지막 응답을 기록해 옛 응답을 새 응답으로 오인하지 않게 합니다.
             runJs(RESPONSE_SCRIPT) { decoded ->
                 baselineText = try {
@@ -408,6 +412,9 @@ class MainActivity : AppCompatActivity() {
                     }
                     if ((attempt + 1) % 60 == 0) {
                         logPageState("대기 ${attempt + 1}초")
+                    }
+                    if (currentProvider == "gemini" && (attempt + 1) % 10 == 0) {
+                        dismissGeminiDialogs()
                     }
                     if (attempt >= 180 && !isNew && !reloadedWhileWaiting) {
                         reloadedWhileWaiting = true
@@ -1273,6 +1280,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Gemini 첫 실행 안내·동의 팝업을 자동으로 넘깁니다. */
+    private fun dismissGeminiDialogs() {
+        val script = """
+            (function() {
+              const labels = /^(계속|동의|확인|시작하기|다음|건너뛰기|agree|continue|ok|got it|next|skip|start)$/i;
+              let clicked = 0;
+              document.querySelectorAll('button, [role="button"]').forEach(function(el) {
+                const label = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                if (labels.test(label) && el.offsetParent !== null) {
+                  el.click();
+                  clicked++;
+                }
+              });
+              return JSON.stringify({clicked: clicked});
+            })();
+        """.trimIndent()
+        runJs(script) { decoded ->
+            try {
+                val clicked = JSONObject(decoded).optInt("clicked")
+                if (clicked > 0) AppLog.log("Gemini 팝업 ${clicked}개 자동 닫음")
+            } catch (e: Exception) {
+                Log.e(TAG, "dismiss dialogs failed", e)
+            }
+        }
+    }
+
     private fun sendPrompt() {
         val prompt = binding.promptInput.text?.toString()?.trim().orEmpty()
         if (prompt.isEmpty()) {
@@ -1721,7 +1754,8 @@ class MainActivity : AppCompatActivity() {
         (function() {
           const all = Array.from(document.querySelectorAll(
             '.ds-markdown, [class*="markdown"], message-content, ' +
-            '.model-response-text, [class*="response-content"]'
+            '.model-response-text, [class*="response-content"], ' +
+            'model-response, .response-container, [data-response-index]'
           ));
           // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
           const nodes = all.filter(function(el) {
