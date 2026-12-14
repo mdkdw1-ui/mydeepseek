@@ -68,6 +68,56 @@ class GitHubClient(private val token: String) {
     }
 
     /** 토큰 검증. 성공하면 로그인 아이디, 실패하면 null. */
+    /** 저장소의 현재 소스 파일들을 프롬프트에 넣을 수 있게 모아 옵니다. */
+    fun fetchSourceContext(owner: String, repo: String, branch: String): String {
+        return try {
+            val (code, body) = request(
+                "GET",
+                "$API/repos/$owner/$repo/git/trees/$branch?recursive=1"
+            )
+            if (code !in 200..299) return ""
+            val tree = JSONObject(body).optJSONArray("tree") ?: return ""
+            val paths = mutableListOf<String>()
+            for (i in 0 until tree.length()) {
+                val item = tree.getJSONObject(i)
+                val path = item.optString("path")
+                if (item.optString("type") != "blob") continue
+                if (path.contains("/build/") || path.startsWith(".git/")) continue
+                if (path.endsWith(".kt") || path.endsWith(".kts") ||
+                    path.endsWith(".xml")
+                ) paths.add(path)
+            }
+            // 앱 소스를 먼저, 빌드 설정을 그다음에 넣습니다.
+            val sorted = paths.sortedBy {
+                when {
+                    it.contains("src/main/java") -> 0
+                    it.endsWith("build.gradle.kts") -> 1
+                    else -> 2
+                }
+            }
+            val sb = StringBuilder()
+            for (path in sorted) {
+                if (sb.length > 45000) break
+                val (c, b) = request(
+                    "GET",
+                    "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+                )
+                if (c !in 200..299) continue
+                val encoded = JSONObject(b).optString("content")
+                    .replace("\n", "")
+                if (encoded.isEmpty()) continue
+                val content = String(
+                    Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8
+                )
+                sb.append("\n--- 현재 파일: ").append(path).append(" ---\n")
+                sb.append(content.take(14000)).append("\n")
+            }
+            sb.toString()
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
     fun validateToken(): String? {
         return try {
             val (code, text) = request("GET", "$API/user")
