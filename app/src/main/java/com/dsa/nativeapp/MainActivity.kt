@@ -419,7 +419,9 @@ class MainActivity : AppCompatActivity() {
                 val result = JSONObject(decoded)
                 val text = result.optString("text").trim()
                 val generating = result.optBoolean("generating")
-                val looksLikePrompt = text.contains("versionCode를 현재보다") ||
+                val looksLikePrompt = text.contains("--- 현재 파일:") ||
+                    text.contains("[현재 소스 파일들]") ||
+                    text.contains("versionCode를 현재보다") ||
                     text.contains("===FILE: 저장소")
                 val isNew = text.isNotBlank() && text != baselineText &&
                     !looksLikePrompt
