@@ -762,6 +762,15 @@ class MainActivity : AppCompatActivity() {
                     if (sep < 0) continue
                     val find = body.substring(0, sep)
                     val replace = body.substring(sep + 1)
+                    if (file.path.endsWith(".kt") &&
+                        (replace.contains("signingConfigs") ||
+                            replace.contains("implementation(\"") ||
+                            replace.contains("---찾기---"))
+                    ) {
+                        AppLog.log("PATCH 거부 · 다른 파일 내용 섞임 · ${file.path}")
+                        patchFailed++
+                        continue
+                    }
                     if (current!!.contains(find)) {
                         current = current.replaceFirst(find, replace)
                         applied++
@@ -1099,7 +1108,7 @@ class MainActivity : AppCompatActivity() {
      * 빌드 로그에서 실제 오류 줄만 골라 전달합니다.
      * 로그 끝부분만 자르면 스택 트레이스만 남고 컴파일 오류가 잘립니다.
      */
-    private fun extractLogTail(zipFile: File, maxChars: Int = 4000): String {
+    private fun extractLogTail(zipFile: File, maxChars: Int = 2500): String {
         return try {
             val entries = mutableListOf<Pair<String, String>>()
             ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
@@ -1587,6 +1596,24 @@ class MainActivity : AppCompatActivity() {
               }
 
               input.focus();
+              const existing = input.tagName === 'TEXTAREA'
+                ? input.value : (input.innerText || '');
+              if (existing && existing.indexOf(text.substring(0, 40)) !== -1) {
+                // 재시도 때 프롬프트를 또 넣지 않고 전송만 다시 누릅니다.
+                setTimeout(function() {
+                  const btns = Array.from(document.querySelectorAll('button'));
+                  const send = btns.find(function(b) {
+                    return /send|submit|전송|보내기/i.test(
+                      (b.getAttribute('aria-label') || '') + (b.className || ''));
+                  });
+                  if (send && !send.disabled) send.click();
+                  input.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+                    bubbles: true
+                  }));
+                }, 400);
+                return JSON.stringify({ok:true, retry:true});
+              }
 
               // execCommand insertText가 React/contenteditable에 가장 확실하게 들어갑니다.
               let inserted = false;
