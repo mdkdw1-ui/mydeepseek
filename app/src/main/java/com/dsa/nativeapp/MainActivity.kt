@@ -80,6 +80,9 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "DsaNative"
         private const val START_URL = "https://chat.deepseek.com/"
         private const val GEMINI_URL = "https://gemini.google.com/app"
+        private const val PERPLEXITY_URL = "https://www.perplexity.ai/"
+        private const val CHATGPT_URL = "https://chatgpt.com/"
+        private val PROVIDERS = listOf("deepseek", "gemini", "perplexity", "chatgpt")
         private const val MAX_AGENT_TURNS = 5
         private const val MAX_WAIT_SECONDS = 900
         private const val MAX_FIX_ATTEMPTS = 3
@@ -145,7 +148,9 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url?.contains("chat.deepseek.com") == true ||
-                    url?.contains("gemini.google.com") == true
+                    url?.contains("gemini.google.com") == true ||
+                    url?.contains("perplexity.ai") == true ||
+                    url?.contains("chatgpt.com") == true
                 ) {
                     status(
                         "${providerLabel()} 로그인 세션 · 저장소 ${settings.repoLabel()}"
@@ -179,7 +184,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.deepThinkButton.setOnClickListener {
-            val next = if (currentProvider == "deepseek") "gemini" else "deepseek"
+            val index = PROVIDERS.indexOf(currentProvider)
+            val next = PROVIDERS[(index + 1) % PROVIDERS.size]
             switchProvider(next) {
                 status("${providerLabel()}로 전환했습니다")
             }
@@ -339,7 +345,7 @@ class MainActivity : AppCompatActivity() {
         )
         switchProvider(provider) {
             if (currentProvider == "deepseek") forceDeepThink(showToast = false)
-            if (currentProvider == "gemini") {
+            if (currentProvider != "deepseek") {
                 dismissGeminiDialogs()
                 uiHandler.postDelayed({ dismissGeminiDialogs() }, 1200)
             }
@@ -416,7 +422,7 @@ class MainActivity : AppCompatActivity() {
                     if ((attempt + 1) % 60 == 0) {
                         logPageState("대기 ${attempt + 1}초")
                     }
-                    if (currentProvider == "gemini" && (attempt + 1) % 10 == 0) {
+                    if (currentProvider != "deepseek" && (attempt + 1) % 10 == 0) {
                         dismissGeminiDialogs()
                     }
                     if (attempt >= 180 && !isNew && !reloadedWhileWaiting) {
@@ -1236,19 +1242,26 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- DeepSeek 웹 조작 ----------
 
-    private fun providerLabel(): String =
-        if (currentProvider == "gemini") "Gemini" else "DeepSeek"
+    private fun providerLabel(): String = when (currentProvider) {
+        "gemini" -> "Gemini"
+        "perplexity" -> "Perplexity"
+        "chatgpt" -> "ChatGPT"
+        else -> "DeepSeek"
+    }
 
-    private fun providerUrl(): String =
-        if (currentProvider == "gemini") GEMINI_URL else START_URL
+    private fun providerUrl(): String = when (currentProvider) {
+        "gemini" -> GEMINI_URL
+        "perplexity" -> PERPLEXITY_URL
+        "chatgpt" -> CHATGPT_URL
+        else -> START_URL
+    }
 
     private fun today(): String =
         java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.KOREA)
             .format(java.util.Date())
 
     private fun updateProviderButton() {
-        binding.deepThinkButton.text =
-            if (currentProvider == "gemini") "Gemini 사용 중" else "DeepSeek 사용 중"
+        binding.deepThinkButton.text = "${providerLabel()} 사용 중"
     }
 
     private fun switchProvider(provider: String, after: () -> Unit) {
@@ -1277,8 +1290,12 @@ class MainActivity : AppCompatActivity() {
             "deepseek" -> "deepseek"
             "gemini" -> "gemini"
             else -> {
-                if (settings.deepseekLimitedDate == today()) "gemini"
-                else if (turn % 2 == 0) "deepseek" else "gemini"
+                val rotation = if (settings.deepseekLimitedDate == today()) {
+                    PROVIDERS.filter { it != "deepseek" }
+                } else {
+                    PROVIDERS
+                }
+                rotation[turn % rotation.size]
             }
         }
     }
@@ -1758,7 +1775,8 @@ class MainActivity : AppCompatActivity() {
           const all = Array.from(document.querySelectorAll(
             '.ds-markdown, [class*="markdown"], message-content, ' +
             '.model-response-text, [class*="response-content"], ' +
-            'model-response, .response-container, [data-response-index]'
+            'model-response, .response-container, [data-response-index], ' +
+            '[data-message-author-role="assistant"], .prose'
           ));
           // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
           const nodes = all.filter(function(el) {
