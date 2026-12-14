@@ -57,6 +57,8 @@ class MainActivity : AppCompatActivity() {
     private var currentProvider = "deepseek"
     private var agentStartProvider = "deepseek"
     private var lastAgentPrompt = ""
+    // 이번 턴 프롬프트에서 한도가 확인된 제공자. 같은 곳으로 되돌아가지 않게 합니다.
+    private val limitTriedProviders = mutableSetOf<String>()
     private var pendingProviderSend: (() -> Unit)? = null
     private var correctionNeeded = false
     private var reloadedWhileWaiting = false
@@ -388,6 +390,7 @@ class MainActivity : AppCompatActivity() {
         lastCaptured = ""
         stableCount = 0
         reloadedWhileWaiting = false
+        limitTriedProviders.clear()
         lastAgentPrompt = prompt
         val provider = chooseProviderForTurn(agentTurn)
         status(
@@ -445,9 +448,29 @@ class MainActivity : AppCompatActivity() {
                     if (currentProvider == "deepseek") {
                         settings.deepseekLimitedDate = today()
                     }
-                    val rotation = listOf("deepseek", "gemini", "chatgpt")
-                        .filter { it != currentProvider }
-                    val nextProvider = rotation.first()
+                    // 현재 제공자 다음 순서로 넘어갑니다. 이미 한도가 확인된 곳과
+                    // 오늘 한도인 DeepSeek로는 되돌아가지 않습니다. 예전 코드는
+                    // Gemini·ChatGPT 한도 때 무조건 DeepSeek로 돌아가, 양쪽 다
+                    // 한도면 서로 오가기만 하고 ChatGPT 차례가 오지 않았습니다.
+                    limitTriedProviders.add(currentProvider)
+                    val order = listOf("deepseek", "gemini", "chatgpt")
+                    val start = order.indexOf(currentProvider).coerceAtLeast(0)
+                    val nextProvider = (1..order.size)
+                        .map { order[(start + it) % order.size] }
+                        .firstOrNull { candidate ->
+                            candidate !in limitTriedProviders &&
+                                !(candidate == "deepseek" &&
+                                    settings.deepseekLimitedDate == today())
+                        }
+                    if (nextProvider == null) {
+                        AppLog.log("모든 제공자 한도 · 에이전트를 멈춥니다")
+                        finishAgent(
+                            "모든 제공자 한도 도달",
+                            if (transcript.isNotEmpty()) saveTranscript() else null
+                        )
+                        handlePendingBlocks()
+                        return@runJs
+                    }
                     AppLog.log(
                         "${providerLabel(currentProvider)} 한도 감지 · " +
                             "${providerLabel(nextProvider)}부터 돌아갑니다"
@@ -455,7 +478,11 @@ class MainActivity : AppCompatActivity() {
                     status("한도 감지 · ${providerLabel(nextProvider)}로 전환해 다시 보냅니다")
                     toast("한도 도달 · ${providerLabel(nextProvider)}로 전환합니다")
                     agentStartProvider = nextProvider
-                    switchProvider(nextProvider) {
+                    switchProvider(
+                        nextProvider,
+                        freshChat = nextProvider == "gemini" ||
+                            nextProvider == "chatgpt"
+                    ) {
                         baselineText = ""
                         lastCaptured = ""
                         stableCount = 0
