@@ -961,7 +961,7 @@ class MainActivity : AppCompatActivity() {
 
         val instruction = """
             GitHub Actions 빌드가 실패했어. 아래 오류 로그를 보고 원인을 고쳐줘.
-            수정된 파일은 전체 내용으로 출력해.
+            큰 파일은 PATCH 형식으로, 작은 파일은 전체 내용으로 출력해.
 
             오류 로그:
             $logTail
@@ -995,7 +995,7 @@ class MainActivity : AppCompatActivity() {
      * 빌드 로그에서 실제 오류 줄만 골라 전달합니다.
      * 로그 끝부분만 자르면 스택 트레이스만 남고 컴파일 오류가 잘립니다.
      */
-    private fun extractLogTail(zipFile: File, maxChars: Int = 12000): String {
+    private fun extractLogTail(zipFile: File, maxChars: Int = 4000): String {
         return try {
             val entries = mutableListOf<Pair<String, String>>()
             ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
