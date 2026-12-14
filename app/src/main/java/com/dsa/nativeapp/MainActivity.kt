@@ -310,7 +310,7 @@ class MainActivity : AppCompatActivity() {
             7. 작업이 끝나면 응답 마지막 줄에 DONE 이라고 써.
             8. .github/workflows/android.yml과 app/build.gradle.kts의 서명 설정(KEYSTORE 환경변수 블록)은 삭제하거나 바꾸지 마.
             9. Termux 명령에 gh CLI를 쓰지 마. 빌드 실패 로그는 앱이 자동으로 제공하니 CMD로 조회하지 마.
-            10. versionCode를 현재보다 낮추지 마. 서명 환경변수 이름(KEYSTORE_PATH 등)을 바꾸지 마.
+            10. 아래에 제공된 파일만으로 수정해. 제공되지 않은 파일은 건드리지 말고, 파일이 없다고 거부하지 마. versionCode를 현재보다 낮추지 마. 서명 환경변수 이름(KEYSTORE_PATH 등)을 바꾸지 마.
         """.trimIndent()
     }
 
