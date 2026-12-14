@@ -77,27 +77,32 @@ class GitHubClient(private val token: String) {
             )
             if (code !in 200..299) return ""
             val tree = JSONObject(body).optJSONArray("tree") ?: return ""
-            val paths = mutableListOf<String>()
+            val paths = mutableListOf<Pair<String, Int>>()
             for (i in 0 until tree.length()) {
                 val item = tree.getJSONObject(i)
                 val path = item.optString("path")
                 if (item.optString("type") != "blob") continue
                 if (path.contains("/build/") || path.startsWith(".git/")) continue
+                // 아이콘·배경 drawable과 잘못 만든 *.gradle.kt는 프롬프트만 차지합니다.
+                if (path.contains("/res/drawable")) continue
+                if (path.endsWith(".gradle.kt")) continue
                 if (path.endsWith(".kt") || path.endsWith(".kts") ||
                     path.endsWith(".xml")
-                ) paths.add(path)
+                ) paths.add(path to item.optInt("size"))
             }
-            // 앱 소스를 먼저, 빌드 설정을 그다음에 넣습니다.
-            val sorted = paths.sortedBy {
-                when {
-                    it.contains("src/main/java") -> 0
-                    it.endsWith("build.gradle.kts") -> 1
-                    else -> 2
-                }
-            }
+            // 큰 앱 소스부터 넣습니다. 핵심 파일이 뒤로 밀려 잘리는 것을 막습니다.
+            val sorted = paths.sortedWith(
+                compareBy<Pair<String, Int>> {
+                    when {
+                        it.first.contains("src/main/java") -> 0
+                        it.first.endsWith("build.gradle.kts") -> 1
+                        else -> 2
+                    }
+                }.thenByDescending { it.second }
+            ).map { it.first }
             val sb = StringBuilder()
             for (path in sorted) {
-                if (sb.length > 45000) break
+                if (sb.length > 100000) break
                 val (c, b) = request(
                     "GET",
                     "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
@@ -110,7 +115,18 @@ class GitHubClient(private val token: String) {
                     Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8
                 )
                 sb.append("\n--- 현재 파일: ").append(path).append(" ---\n")
-                sb.append(content.take(14000)).append("\n")
+                // 파일 하나를 14,000자에서 자르면 핵심 파일 뒷부분이 사라진 채
+                // 전체 재출력을 요구하게 됩니다. 45,000자까지는 통째로 넣고,
+                // 그래도 잘리면 잘렸다고 명시해 부분 소스로 재작성하지 않게 합니다.
+                sb.append(content.take(45000))
+                if (content.length > 45000) {
+                    sb.append(
+                        "\n[주의: 이 파일은 ${content.length}자 중 앞 45,000자만 " +
+                            "제공됐습니다. 보이지 않는 뒷부분을 지어내서 이 파일을 " +
+                            "전체 재출력하지 마세요.]"
+                    )
+                }
+                sb.append("\n")
             }
             sb.toString()
         } catch (e: Exception) {
