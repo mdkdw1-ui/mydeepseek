@@ -64,21 +64,23 @@ object FileBlockParser {
             END_REGEX.find(body)?.let { end ->
                 body = body.substring(0, end.range.first)
             }
-            val findMark = body.indexOf("---찾기---")
-            val replaceMark = body.indexOf("---바꾸기---")
-            if (findMark < 0 || replaceMark <= findMark) continue
-            val find = stripCodeFence(
-                body.substring(findMark + "---찾기---".length, replaceMark)
-                    .trim('\n', '\r')
-            )
-            val replace = stripCodeFence(
-                body.substring(replaceMark + "---바꾸기---".length)
-                    .trim('\n', '\r')
-            )
-            if (find.isBlank()) continue
-            result.add(
-                FileBlock(path, PATCH_MARKER + find + "\u0000" + replace)
-            )
+            // 한 PATCH 블록 안에 찾기/바꾸기 쌍이 여러 개일 수 있습니다.
+            val segments = body.split("---찾기---").drop(1)
+            for (segment in segments) {
+                val replaceMark = segment.indexOf("---바꾸기---")
+                if (replaceMark < 0) continue
+                val find = stripCodeFence(
+                    segment.substring(0, replaceMark).trim('\n', '\r')
+                )
+                val replace = stripCodeFence(
+                    segment.substring(replaceMark + "---바꾸기---".length)
+                        .trim('\n', '\r')
+                )
+                if (find.isBlank()) continue
+                result.add(
+                    FileBlock(path, PATCH_MARKER + find + "\u0000" + replace)
+                )
+            }
         }
         // END 표시가 빠져도 다음 FILE 표시까지를 내용으로 봅니다.
         val starts = FILE_START_REGEX.findAll(text).toList()
