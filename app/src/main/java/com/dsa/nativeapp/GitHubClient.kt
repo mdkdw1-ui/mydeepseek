@@ -122,7 +122,7 @@ class GitHubClient(private val token: String) {
                 // build.gradle.kts와 핵심 파일 1개는 한도를 넘어도 넣고,
                 // 큰 파일을 건너뛴 뒤에도 작은 파일은 계속 채웁니다.
                 if (includedJava >= 1 &&
-                    sb.length + minOf(content.length, 14000) > 32000
+                    sb.length + minOf(content.length, 10000) > 24000
                 ) {
                     continue
                 }
@@ -131,8 +131,8 @@ class GitHubClient(private val token: String) {
                 // 파일 하나를 14,000자에서 자르면 핵심 파일 뒷부분이 사라진 채
                 // 전체 재출력을 요구하게 됩니다. 45,000자까지는 통째로 넣고,
                 // 그래도 잘리면 잘렸다고 명시해 부분 소스로 재작성하지 않게 합니다.
-                sb.append(content.take(14000))
-                if (content.length > 14000) {
+                sb.append(content.take(10000))
+                if (content.length > 10000) {
                     sb.append(
                         "\n[주의: 이 파일은 ${content.length}자 중 앞부분만 " +
                             "제공됐습니다. 전체 재출력하지 말고 ===PATCH:=== 형식으로 " +
