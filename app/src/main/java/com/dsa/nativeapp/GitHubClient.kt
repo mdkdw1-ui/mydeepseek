@@ -90,21 +90,22 @@ class GitHubClient(private val token: String) {
                     path.endsWith(".xml")
                 ) paths.add(path to item.optInt("size"))
             }
-            // 큰 앱 소스부터 넣습니다. 핵심 파일이 뒤로 밀려 잘리는 것을 막습니다.
+            // build.gradle.kts를 맨 앞에 둡니다. 뒤에 두면 핵심 파일이
+            // 한도를 다 써서 버전 파일을 못 넣고, 제공자가 버전 값을
+            // 추측하거나 파일이 없다고 거부합니다.
+            // 그다음 큰 앱 소스부터 넣어 핵심 파일이 잘리지 않게 합니다.
             val sorted = paths.sortedWith(
                 compareBy<Pair<String, Int>> {
                     when {
-                        it.first.contains("src/main/java") -> 0
-                        it.first.endsWith("build.gradle.kts") -> 1
+                        it.first.endsWith("build.gradle.kts") -> 0
+                        it.first.contains("src/main/java") -> 1
                         else -> 2
                     }
                 }.thenByDescending { it.second }
             ).map { it.first }
             val sb = StringBuilder()
+            var includedJava = 0
             for (path in sorted) {
-                // 무료 제공자 입력 한계(약 5만 자)를 넘으면 뒷부분이 잘려
-                // 파일이 없다고 거부합니다. 전체 42,000자 안에서 핵심 파일만 넣습니다.
-                if (sb.length > 42000) break
                 val (c, b) = request(
                     "GET",
                     "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
@@ -116,9 +117,16 @@ class GitHubClient(private val token: String) {
                 val content = String(
                     Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8
                 )
-                if (sb.length + content.length > 46000 &&
-                    sb.isNotEmpty()
-                ) continue
+                // 무료 제공자 입력 한계를 넘으면 뒷부분이 잘려 파일이
+                // 없다고 거부합니다. 전체 42,000자를 넘기지 않되,
+                // build.gradle.kts와 핵심 파일 1개는 한도를 넘어도 넣고,
+                // 큰 파일을 건너뛴 뒤에도 작은 파일은 계속 채웁니다.
+                if (includedJava >= 1 &&
+                    sb.length + content.length > 42000
+                ) {
+                    continue
+                }
+                if (path.contains("src/main/java")) includedJava++
                 sb.append("\n--- 현재 파일: ").append(path).append(" ---\n")
                 // 파일 하나를 14,000자에서 자르면 핵심 파일 뒷부분이 사라진 채
                 // 전체 재출력을 요구하게 됩니다. 45,000자까지는 통째로 넣고,
