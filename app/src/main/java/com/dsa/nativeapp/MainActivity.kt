@@ -1939,6 +1939,17 @@ class MainActivity : AppCompatActivity() {
           let text = nodes.length
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
+          // 답변 블록이 마지막이 아닐 수 있어, PATCH/FILE/DONE이 있고
+          // 프롬프트 규칙이 없는 블록을 우선합니다.
+          for (let i = nodes.length - 1; i >= 0; i--) {
+            const t = nodes[i].innerText || '';
+            if ((t.includes('PATCH:') || t.includes('FILE:')) &&
+                !t.includes('출력 규칙') &&
+                !t.includes('[현재 소스 파일들]')) {
+              text = t;
+              break;
+            }
+          }
           const bodyText = (document.body ? document.body.innerText : '') || '';
           const promptEcho = text.includes('versionCode를 현재보다') ||
             text.includes('===FILE: 저장소');
@@ -1946,7 +1957,17 @@ class MainActivity : AppCompatActivity() {
             // ChatGPT 모바일 웹처럼 응답 블록 셀렉터가 안 맞는 경우,
             // 프롬프트 규칙 끝부분 뒤부터를 답변으로 봅니다.
             const marker = '바꾸지 마.';
-            const idx = bodyText.lastIndexOf(marker);
+            let idx = bodyText.lastIndexOf('Gemini의 응답');
+            if (idx >= 0) {
+              text = bodyText.slice(idx + 'Gemini의 응답'.length);
+              const footers2 = ['Gemini는 AI이며'];
+              for (const footer of footers2) {
+                const cut = text.indexOf(footer);
+                if (cut >= 0) text = text.slice(0, cut);
+              }
+              text = text.trim();
+            } else {
+            idx = bodyText.lastIndexOf(marker);
             if (idx >= 0) {
               text = bodyText.slice(idx + marker.length);
               const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기',
@@ -1956,6 +1977,7 @@ class MainActivity : AppCompatActivity() {
                 if (cut >= 0) text = text.slice(0, cut);
               }
               text = text.trim().replace(/^Gemini의 응답\s*/, '');
+            }
             }
           }
 
