@@ -37,8 +37,49 @@ object FileBlockParser {
         """([A-Za-z0-9_./-]+\.(?:kt|kts|xml|gradle|properties|json|ya?ml|md|txt|gitignore))"""
     )
 
+    // 큰 파일 부분 수정 형식:
+    // ===PATCH: 경로===
+    // ---찾기---
+    // 기존 코드 (제공된 소스에서 그대로 복사)
+    // ---바꾸기---
+    // 새 코드
+    // ===END===
+    private val PATCH_START_REGEX = Regex("""===\\s*PATCH\\s*:\\s*(.+?)\\s*===""")
+    const val PATCH_MARKER = "\u0000PATCH\u0000"
+
     fun parseFiles(text: String): List<FileBlock> {
         val result = mutableListOf<FileBlock>()
+        val patchStarts = PATCH_START_REGEX.findAll(text).toList()
+        for ((index, match) in patchStarts.withIndex()) {
+            val rawPath = match.groupValues[1].trim().trim('`', '"', '\'')
+            val pathCandidate = PATH_REGEX.find(rawPath)?.value ?: rawPath
+            val path = normalizePath(pathCandidate) ?: continue
+            val contentStart = match.range.last + 1
+            val contentEnd = if (index + 1 < patchStarts.size) {
+                patchStarts[index + 1].range.first
+            } else {
+                text.length
+            }
+            var body = text.substring(contentStart, contentEnd)
+            END_REGEX.find(body)?.let { end ->
+                body = body.substring(0, end.range.first)
+            }
+            val findMark = body.indexOf("---찾기---")
+            val replaceMark = body.indexOf("---바꾸기---")
+            if (findMark < 0 || replaceMark <= findMark) continue
+            val find = stripCodeFence(
+                body.substring(findMark + "---찾기---".length, replaceMark)
+                    .trim('\n', '\r')
+            )
+            val replace = stripCodeFence(
+                body.substring(replaceMark + "---바꾸기---".length)
+                    .trim('\n', '\r')
+            )
+            if (find.isBlank()) continue
+            result.add(
+                FileBlock(path, PATCH_MARKER + find + "\u0000" + replace)
+            )
+        }
         // END 표시가 빠져도 다음 FILE 표시까지를 내용으로 봅니다.
         val starts = FILE_START_REGEX.findAll(text).toList()
         for ((index, match) in starts.withIndex()) {
@@ -64,9 +105,22 @@ object FileBlockParser {
         if (result.isEmpty()) {
             result.addAll(parseFencedFiles(text))
         }
-        // 같은 경로가 여러 번 나오면 마지막 것만 사용
+        // 같은 경로가 여러 번 나오면 마지막 것만 사용하되,
+        // PATCH는 여러 개를 이어 붙여 모두 적용합니다.
         val byPath = LinkedHashMap<String, FileBlock>()
-        for (block in result) byPath[block.path] = block
+        for (block in result) {
+            val prev = byPath[block.path]
+            if (prev != null &&
+                prev.content.startsWith(PATCH_MARKER) &&
+                block.content.startsWith(PATCH_MARKER)
+            ) {
+                byPath[block.path] = FileBlock(
+                    block.path, prev.content + "\u0001" + block.content
+                )
+            } else {
+                byPath[block.path] = block
+            }
+        }
         return byPath.values.toList()
     }
 
