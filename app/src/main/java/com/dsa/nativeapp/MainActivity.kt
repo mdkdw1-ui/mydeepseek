@@ -280,8 +280,8 @@ class MainActivity : AppCompatActivity() {
         if (taskOverride == null) binding.promptInput.text?.clear()
 
         AppLog.log("에이전트 시작 · 지시: ${task.take(100)}")
-        status("에이전트 시작 · DeepThink 확인 중")
-        forceDeepThink(showToast = false)
+        status("에이전트 시작 · ${providerLabel(currentProvider)}")
+        if (currentProvider == "deepseek") forceDeepThink(showToast = false)
         uiHandler.postDelayed({ sendAgentTurn() }, 400)
     }
 
@@ -307,14 +307,36 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
     }
 
+    private fun contextBlock(): String {
+        val files = if (pendingFiles.isEmpty()) {
+            "아직 없음"
+        } else {
+            pendingFiles.keys.joinToString(", ")
+        }
+        val lastSummary = lastResponseText
+            .substringBefore("===FILE:")
+            .trim()
+            .take(600)
+        return """
+            [작업 맥락 - 이전 대화가 없어도 이 내용만으로 이어서 진행해줘]
+            현재 저장소: ${settings.repoLabel()} (안드로이드 앱, Kotlin, GitHub Actions로 APK 빌드)
+            원래 작업 지시: $agentInstruction
+            지금까지 받은 파일: $files
+            직전 답변 요약: ${if (lastSummary.isEmpty()) "없음" else lastSummary}
+            이미 받은 파일은 다시 출력하지 말고, 남은 작업만 출력해줘.
+        """.trimIndent()
+    }
+
     private fun sendAgentTurn() {
         if (!agentRunning) return
 
         val prompt = if (correctionNeeded) {
             correctionNeeded = false
             """
+            ${contextBlock()}
+
             방금 답변에서 파일 블록을 찾지 못해 저장하지 못했어.
-            만든 파일들을 설명 없이 아래 형식으로만 다시 출력해. 코드펜스로 감싸지 마.
+            원래 작업 지시에 필요한 파일들을 설명 없이 아래 형식으로 출력해. 코드펜스로 감싸지 마.
 
             ${formatRules()}
             """.trimIndent()
@@ -330,6 +352,8 @@ class MainActivity : AppCompatActivity() {
             """.trimIndent()
         } else {
             """
+            ${contextBlock()}
+
             이전 답변을 이어서 진행해줘. 아직 끝나지 않았다면 남은 파일/명령만 같은 형식으로 출력하고, 완료됐으면 마지막 줄에 DONE 이라고 써.
 
             ${formatRules()}
@@ -460,7 +484,7 @@ class MainActivity : AppCompatActivity() {
 
         val done = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
         AppLog.log(
-            "DeepSeek 응답 ${agentTurn}턴 수신 · ${text.length}자 · " +
+            "${providerLabel(currentProvider)} 응답 ${agentTurn}턴 수신 · ${text.length}자 · " +
                 "파일 ${pendingFiles.size}개 · 명령 ${pendingCmds.size}개 · DONE=$done"
         )
         AppLog.log(
@@ -477,8 +501,12 @@ class MainActivity : AppCompatActivity() {
             AppLog.log("FILE 표시 주변 원문: $snippet")
         }
 
+        val questionOnly = listOf("찾아", "방법", "설명", "왜", "어떻게", "알려줘")
+            .any { agentInstruction.contains(it) } &&
+            !listOf("해줘", "수정", "추가", "고쳐", "만들어")
+                .any { agentInstruction.contains(it) }
         if (done && pendingFiles.isEmpty() && pendingCmds.isEmpty() &&
-            agentTurn < MAX_AGENT_TURNS
+            agentTurn < MAX_AGENT_TURNS && !questionOnly
         ) {
             correctionNeeded = true
             AppLog.log("파일이 없어 형식 교정을 요청합니다")
@@ -1836,14 +1864,15 @@ class MainActivity : AppCompatActivity() {
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
           const bodyText = (document.body ? document.body.innerText : '') || '';
-          if (!text && bodyText) {
+          if (text.trim().length < 30 && bodyText) {
             // ChatGPT 모바일 웹처럼 응답 블록 셀렉터가 안 맞는 경우,
             // 프롬프트 규칙 끝부분 뒤부터를 답변으로 봅니다.
             const marker = '바꾸지 마.';
             const idx = bodyText.lastIndexOf(marker);
             if (idx >= 0) {
               text = bodyText.slice(idx + marker.length);
-              const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기'];
+              const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기',
+                'Gemini는 AI이며', 'Gemini의 응답'];
               for (const footer of footers) {
                 const cut = text.indexOf(footer);
                 if (cut >= 0) text = text.slice(0, cut);
