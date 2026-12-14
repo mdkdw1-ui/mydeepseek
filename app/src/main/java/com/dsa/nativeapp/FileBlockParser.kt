@@ -110,6 +110,10 @@ object FileBlockParser {
         if (path.isBlank()) return null
         if (path.startsWith("/")) return null
         if (path.split("/").any { it == ".." || it.isBlank() }) return null
+        // 프롬프트 예시 문구(저장소 기준 상대 경로 등)가 파일로 올라가지 않게 막습니다.
+        if (path.contains(" ")) return null
+        if (!path.contains(".") && !path.contains("/")) return null
+        if (path.any { it in '가'..'힣' }) return null
         return path
     }
 
