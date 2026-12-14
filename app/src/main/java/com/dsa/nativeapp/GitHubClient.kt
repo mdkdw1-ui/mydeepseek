@@ -122,7 +122,7 @@ class GitHubClient(private val token: String) {
                 // build.gradle.kts와 핵심 파일 1개는 한도를 넘어도 넣고,
                 // 큰 파일을 건너뛴 뒤에도 작은 파일은 계속 채웁니다.
                 if (includedJava >= 1 &&
-                    sb.length + content.length > 42000
+                    sb.length + minOf(content.length, 14000) > 32000
                 ) {
                     continue
                 }
@@ -131,12 +131,12 @@ class GitHubClient(private val token: String) {
                 // 파일 하나를 14,000자에서 자르면 핵심 파일 뒷부분이 사라진 채
                 // 전체 재출력을 요구하게 됩니다. 45,000자까지는 통째로 넣고,
                 // 그래도 잘리면 잘렸다고 명시해 부분 소스로 재작성하지 않게 합니다.
-                sb.append(content.take(45000))
-                if (content.length > 45000) {
+                sb.append(content.take(14000))
+                if (content.length > 14000) {
                     sb.append(
-                        "\n[주의: 이 파일은 ${content.length}자 중 앞 45,000자만 " +
-                            "제공됐습니다. 보이지 않는 뒷부분을 지어내서 이 파일을 " +
-                            "전체 재출력하지 마세요.]"
+                        "\n[주의: 이 파일은 ${content.length}자 중 앞부분만 " +
+                            "제공됐습니다. 전체 재출력하지 말고 ===PATCH:=== 형식으로 " +
+                            "바꿀 부분만 출력하세요. 뒷부분이 필요 없다고 거부하지 마세요.]"
                     )
                 }
                 sb.append("\n")
@@ -144,6 +144,24 @@ class GitHubClient(private val token: String) {
             sb.toString()
         } catch (e: Exception) {
             ""
+        }
+    }
+
+    fun fetchFileContent(
+        owner: String, repo: String, path: String, branch: String
+    ): String? {
+        return try {
+            val (code, body) = request(
+                "GET",
+                "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+            )
+            if (code !in 200..299) return null
+            val encoded = JSONObject(body).optString("content")
+                .replace("\n", "")
+            if (encoded.isEmpty()) return null
+            String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+        } catch (e: Exception) {
+            null
         }
     }
 
