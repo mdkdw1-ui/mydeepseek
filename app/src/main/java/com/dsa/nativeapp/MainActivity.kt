@@ -1864,7 +1864,9 @@ class MainActivity : AppCompatActivity() {
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
           const bodyText = (document.body ? document.body.innerText : '') || '';
-          if (text.trim().length < 30 && bodyText) {
+          const promptEcho = text.includes('versionCode를 현재보다') ||
+            text.includes('===FILE: 저장소');
+          if ((text.trim().length < 30 || promptEcho) && bodyText) {
             // ChatGPT 모바일 웹처럼 응답 블록 셀렉터가 안 맞는 경우,
             // 프롬프트 규칙 끝부분 뒤부터를 답변으로 봅니다.
             const marker = '바꾸지 마.';
@@ -1872,12 +1874,12 @@ class MainActivity : AppCompatActivity() {
             if (idx >= 0) {
               text = bodyText.slice(idx + marker.length);
               const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기',
-                'Gemini는 AI이며', 'Gemini의 응답'];
+                'Gemini는 AI이며'];
               for (const footer of footers) {
                 const cut = text.indexOf(footer);
                 if (cut >= 0) text = text.slice(0, cut);
               }
-              text = text.trim();
+              text = text.trim().replace(/^Gemini의 응답\s*/, '');
             }
           }
 
