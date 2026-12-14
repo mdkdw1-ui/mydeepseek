@@ -710,7 +710,7 @@ class MainActivity : AppCompatActivity() {
     private fun bumpVersion(content: String, remoteGradle: String): String? {
         val remoteCode = extractVersionCode(remoteGradle) ?: return null
         var result = Regex("""(versionCode\s*=\s*)\d+""")
-            .replaceFirst(content) { it.groupValues[1] + (remoteCode + 1) }
+            .replace(content) { it.groupValues[1] + (remoteCode + 1) }
         val remoteName = Regex("""versionName\s*=\s*"(\d+)\.(\d+)"""")
             .find(remoteGradle)
         if (remoteName != null) {
@@ -722,7 +722,7 @@ class MainActivity : AppCompatActivity() {
                 "$major.${minor.toString().padStart(2, '0')}"
             }
             result = Regex("""(versionName\s*=\s*")\d+\.\d+(")""")
-                .replaceFirst(result) {
+                .replace(result) {
                     it.groupValues[1] + newName + it.groupValues[2]
                 }
         }
