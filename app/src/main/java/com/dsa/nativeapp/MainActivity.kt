@@ -158,8 +158,14 @@ class MainActivity : AppCompatActivity() {
                         "${providerLabel()} 로그인 세션 · 저장소 ${settings.repoLabel()}"
                     )
                 }
+                val hostMatches = when (currentProvider) {
+                    "gemini" -> url?.contains("gemini.google.com") == true
+                    "chatgpt" -> url?.contains("chatgpt.com") == true
+                    "perplexity" -> url?.contains("perplexity.ai") == true
+                    else -> url?.contains("chat.deepseek.com") == true
+                }
                 val pending = pendingProviderSend
-                if (pending != null) {
+                if (pending != null && hostMatches) {
                     pendingProviderSend = null
                     binding.webView.postDelayed({ pending() }, 1500)
                 }
@@ -388,7 +394,10 @@ class MainActivity : AppCompatActivity() {
             "에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS · " +
                 providerLabel(provider)
         )
-        switchProvider(provider) {
+        switchProvider(
+            provider,
+            freshChat = provider == "gemini" || provider == "chatgpt"
+        ) {
             if (currentProvider == "deepseek") forceDeepThink(showToast = false)
             if (currentProvider != "deepseek") {
                 dismissGeminiDialogs()
@@ -432,15 +441,19 @@ class MainActivity : AppCompatActivity() {
                 val isNew = text.isNotBlank() && text != baselineText &&
                     !looksLikePrompt
 
-                if (result.optBoolean("limitHit") && currentProvider == "deepseek") {
-                    settings.deepseekLimitedDate = today()
-                    val nextProvider = PROVIDERS.first { it != "deepseek" }
+                if (result.optBoolean("limitHit") && attempt >= 10 && !isNew) {
+                    if (currentProvider == "deepseek") {
+                        settings.deepseekLimitedDate = today()
+                    }
+                    val rotation = listOf("deepseek", "gemini", "chatgpt")
+                        .filter { it != currentProvider }
+                    val nextProvider = rotation.first()
                     AppLog.log(
-                        "DeepSeek 한도 감지 · 오늘은 DeepSeek를 제외하고 " +
+                        "${providerLabel(currentProvider)} 한도 감지 · " +
                             "${providerLabel(nextProvider)}부터 돌아갑니다"
                     )
-                    status("DeepSeek 한도 · ${providerLabel(nextProvider)}로 전환해 다시 보냅니다")
-                    toast("DeepSeek 한도 도달 · ${providerLabel(nextProvider)}로 전환합니다")
+                    status("한도 감지 · ${providerLabel(nextProvider)}로 전환해 다시 보냅니다")
+                    toast("한도 도달 · ${providerLabel(nextProvider)}로 전환합니다")
                     agentStartProvider = nextProvider
                     switchProvider(nextProvider) {
                         baselineText = ""
@@ -480,7 +493,8 @@ class MainActivity : AppCompatActivity() {
                     if (currentProvider != "deepseek" && (attempt + 1) % 10 == 0) {
                         dismissGeminiDialogs()
                     }
-                    if (attempt >= 180 && !isNew && !reloadedWhileWaiting) {
+                    if (attempt >= 180 && !isNew && !reloadedWhileWaiting &&
+                        currentProvider == "deepseek") {
                         reloadedWhileWaiting = true
                         AppLog.log("응답이 없어 페이지를 새로고침합니다")
                         binding.webView.reload()
@@ -1495,8 +1509,12 @@ class MainActivity : AppCompatActivity() {
         binding.deepThinkButton.text = "${providerLabel()} 사용 중"
     }
 
-    private fun switchProvider(provider: String, after: () -> Unit) {
-        if (provider == currentProvider) {
+    private fun switchProvider(
+        provider: String,
+        freshChat: Boolean = false,
+        after: () -> Unit
+    ) {
+        if (provider == currentProvider && !freshChat) {
             after()
             return
         }
@@ -1606,7 +1624,9 @@ class MainActivity : AppCompatActivity() {
               input.focus();
               const existing = input.tagName === 'TEXTAREA'
                 ? input.value : (input.innerText || '');
-              if (existing && existing.indexOf(text.substring(0, 40)) !== -1) {
+              const norm = function(t) { return t.replace(/\s+/g, ''); };
+              if (existing &&
+                  norm(existing).indexOf(norm(text.substring(0, 60))) !== -1) {
                 // 재시도 때 프롬프트를 또 넣지 않고 전송만 다시 누릅니다.
                 setTimeout(function() {
                   const btns = Array.from(document.querySelectorAll('button'));
@@ -1627,7 +1647,14 @@ class MainActivity : AppCompatActivity() {
               let inserted = false;
               try {
                 document.execCommand('selectAll', false, null);
-                inserted = document.execCommand('insertText', false, text);
+                inserted = true;
+                for (let i = 0; i < text.length; i += 6000) {
+                  if (!document.execCommand(
+                        'insertText', false, text.slice(i, i + 6000))) {
+                    inserted = false;
+                    break;
+                  }
+                }
               } catch (e) {
                 inserted = false;
               }
@@ -1807,9 +1834,14 @@ class MainActivity : AppCompatActivity() {
                 document.querySelectorAll('button, [role="button"]')
               );
               const generating = buttons.some(function(el) {
-                const label = (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '');
-                return /stop|중지|停止/i.test(label);
-              });
+                const label = (el.getAttribute('aria-label') || '') + ' ' +
+                  (el.innerText || '') + ' ' + (el.className || '') + ' ' +
+                  (el.getAttribute('data-testid') || '');
+                return /stop|중지|停止|generating/i.test(label);
+              }) || !!document.querySelector(
+                '[data-testid="stop-button"], button[aria-label*="응답 중지"], ' +
+                'button[aria-label*="Stop"]'
+              );
               return JSON.stringify({
                 inputEmpty: !value || value.trim().length === 0,
                 generating: generating
@@ -1833,8 +1865,8 @@ class MainActivity : AppCompatActivity() {
                             5000
                         )
                     } else {
-                        status("전송 실패 · DeepSeek 입력창을 확인하세요")
-                        toast("전송이 안 됐습니다. DeepSeek 화면을 확인하세요.")
+                        status("전송 실패 · ${providerLabel()} 입력창을 확인하세요")
+                        toast("전송이 안 됐습니다. ${providerLabel()} 화면을 확인하세요.")
                         if (isAgent) stopAgent("전송 실패")
                     }
                 }
@@ -2076,7 +2108,8 @@ class MainActivity : AppCompatActivity() {
             '.ds-markdown, [class*="markdown"], message-content, ' +
             '.model-response-text, [class*="response-content"], ' +
             'model-response, .response-container, [data-response-index], ' +
-            '[data-message-author-role="assistant"], [data-qa="answer"], .prose'
+            '[data-message-author-role="assistant"], [data-qa="answer"], .prose, ' +
+            'article[data-testid^="conversation-turn"]'
           ));
           // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
           const nodes = all.filter(function(el) {
@@ -2119,7 +2152,8 @@ class MainActivity : AppCompatActivity() {
             if (idx >= 0) {
               text = bodyText.slice(idx + marker.length);
               const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기',
-                'Gemini는 AI이며'];
+                'Gemini는 AI이며', '대화 공유', 'Docs로 내보내기', 'Gmail 초안 작성',
+                'Plus로 업그레이드', '이 대화가 길어질수록', '광고 옵션'];
               for (const footer of footers) {
                 const cut = text.indexOf(footer);
                 if (cut >= 0) text = text.slice(0, cut);
@@ -2134,7 +2168,10 @@ class MainActivity : AppCompatActivity() {
             const label = (button.getAttribute('aria-label') || '') + ' ' +
               (button.innerText || '') + ' ' + (button.className || '');
             return /stop|중지|停止|generating/i.test(label);
-          });
+          }) || !!document.querySelector(
+            '[data-testid="stop-button"], button[aria-label*="응답 중지"], ' +
+            'button[aria-label*="Stop generating"]'
+          );
 
           const body = (document.body ? document.body.innerText : '') || '';
           const limitHit = /사용 한도|한도에 도달|서버 과부하|rate limit|usage limit|overloaded|too many requests/i
