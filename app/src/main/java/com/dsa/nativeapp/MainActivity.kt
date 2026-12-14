@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var lastCaptured = ""
     private var baselineText = ""
     private var currentProvider = "deepseek"
+    private var agentStartProvider = "deepseek"
     private var lastAgentPrompt = ""
     private var pendingProviderSend: (() -> Unit)? = null
     private var correctionNeeded = false
@@ -264,6 +265,7 @@ class MainActivity : AppCompatActivity() {
         agentRunning = true
         updateBackgroundWork()
         agentTurn = 0
+        agentStartProvider = currentProvider
         currentTask = task
         agentInstruction = task
         transcript.setLength(0)
@@ -341,7 +343,7 @@ class MainActivity : AppCompatActivity() {
         val provider = chooseProviderForTurn(agentTurn)
         status(
             "에이전트 요청 전송 · ${agentTurn + 1}/$MAX_AGENT_TURNS · " +
-                if (provider == "gemini") "Gemini" else "DeepSeek"
+                providerLabel(provider)
         )
         switchProvider(provider) {
             if (currentProvider == "deepseek") forceDeepThink(showToast = false)
@@ -387,10 +389,15 @@ class MainActivity : AppCompatActivity() {
 
                 if (result.optBoolean("limitHit") && currentProvider == "deepseek") {
                     settings.deepseekLimitedDate = today()
-                    AppLog.log("DeepSeek 한도 감지 · 오늘은 Gemini만 사용합니다")
-                    status("DeepSeek 한도 · Gemini로 전환해 다시 보냅니다")
-                    toast("DeepSeek 한도 도달 · Gemini로 전환합니다")
-                    switchProvider("gemini") {
+                    val nextProvider = PROVIDERS.first { it != "deepseek" }
+                    AppLog.log(
+                        "DeepSeek 한도 감지 · 오늘은 DeepSeek를 제외하고 " +
+                            "${providerLabel(nextProvider)}부터 돌아갑니다"
+                    )
+                    status("DeepSeek 한도 · ${providerLabel(nextProvider)}로 전환해 다시 보냅니다")
+                    toast("DeepSeek 한도 도달 · ${providerLabel(nextProvider)}로 전환합니다")
+                    agentStartProvider = nextProvider
+                    switchProvider(nextProvider) {
                         baselineText = ""
                         lastCaptured = ""
                         stableCount = 0
@@ -1242,12 +1249,13 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- DeepSeek 웹 조작 ----------
 
-    private fun providerLabel(): String = when (currentProvider) {
-        "gemini" -> "Gemini"
-        "perplexity" -> "Perplexity"
-        "chatgpt" -> "ChatGPT"
-        else -> "DeepSeek"
-    }
+    private fun providerLabel(provider: String = currentProvider): String =
+        when (provider) {
+            "gemini" -> "Gemini"
+            "perplexity" -> "Perplexity"
+            "chatgpt" -> "ChatGPT"
+            else -> "DeepSeek"
+        }
 
     private fun providerUrl(): String = when (currentProvider) {
         "gemini" -> GEMINI_URL
@@ -1284,27 +1292,29 @@ class MainActivity : AppCompatActivity() {
         }, 12000)
     }
 
-    /** 자동 모드: 턴마다 번갈아, DeepSeek 한도 걸린 날은 Gemini만 */
+    /**
+     * 자동 모드: 에이전트 시작 때 선택돼 있던 제공자부터 턴마다 돌아갑니다.
+     * 예: Perplexity를 골라 시작하면 Perplexity → ChatGPT → DeepSeek → Gemini 순입니다.
+     * DeepSeek 한도가 걸린 날은 DeepSeek만 제외합니다.
+     */
     private fun chooseProviderForTurn(turn: Int): String {
-        return when (settings.providerMode) {
-            "deepseek" -> "deepseek"
-            "gemini" -> "gemini"
-            else -> {
-                val rotation = if (settings.deepseekLimitedDate == today()) {
-                    PROVIDERS.filter { it != "deepseek" }
-                } else {
-                    PROVIDERS
-                }
-                rotation[turn % rotation.size]
-            }
+        if (settings.providerMode in PROVIDERS) return settings.providerMode
+
+        val startIndex = PROVIDERS.indexOf(agentStartProvider).coerceAtLeast(0)
+        val rotated = PROVIDERS.drop(startIndex) + PROVIDERS.take(startIndex)
+        val rotation = if (settings.deepseekLimitedDate == today()) {
+            rotated.filter { it != "deepseek" }
+        } else {
+            rotated
         }
+        return rotation[turn % rotation.size]
     }
 
     /** Gemini 첫 실행 안내·동의 팝업을 자동으로 넘깁니다. */
     private fun dismissGeminiDialogs() {
         val script = """
             (function() {
-              const labels = /^(계속|동의|확인|시작하기|다음|건너뛰기|agree|continue|ok|got it|next|skip|start)$/i;
+              const labels = /^(계속|계속하기|동의|확인|시작하기|다음|건너뛰기|나중에|닫기|agree|continue|ok|got it|next|skip|start|later|not now|close|dismiss)$/i;
               let clicked = 0;
               document.querySelectorAll('button, [role="button"]').forEach(function(el) {
                 const label = (el.innerText || el.getAttribute('aria-label') || '').trim();
@@ -1319,7 +1329,7 @@ class MainActivity : AppCompatActivity() {
         runJs(script) { decoded ->
             try {
                 val clicked = JSONObject(decoded).optInt("clicked")
-                if (clicked > 0) AppLog.log("Gemini 팝업 ${clicked}개 자동 닫음")
+                if (clicked > 0) AppLog.log("${providerLabel()} 팝업 ${clicked}개 자동 닫음")
             } catch (e: Exception) {
                 Log.e(TAG, "dismiss dialogs failed", e)
             }
@@ -1342,9 +1352,27 @@ class MainActivity : AppCompatActivity() {
         val script = """
             (function() {
               const text = $quoted;
-              const input = document.querySelector('textarea')
-                || document.querySelector('div[contenteditable="true"]')
-                || document.querySelector('[contenteditable="true"]');
+              const inputSelectors = [
+                '#prompt-textarea',
+                'textarea[placeholder*="Ask"]',
+                'textarea[placeholder*="질문"]',
+                'textarea[name="q"]',
+                'div.ProseMirror[contenteditable="true"]',
+                'rich-textarea .ql-editor[contenteditable="true"]',
+                'textarea',
+                'div[contenteditable="true"]',
+                '[contenteditable="true"]'
+              ];
+              let input = null;
+              for (const selector of inputSelectors) {
+                const candidates = Array.from(document.querySelectorAll(selector));
+                input = candidates.find(function(el) {
+                  const rect = el.getBoundingClientRect();
+                  return rect.width > 0 && rect.height > 0 &&
+                    el.offsetParent !== null && !el.disabled;
+                }) || null;
+                if (input) break;
+              }
 
               if (!input) {
                 return JSON.stringify({ok:false, reason:'input-not-found'});
@@ -1392,13 +1420,24 @@ class MainActivity : AppCompatActivity() {
               }
 
               function findSend() {
+                const exact = document.querySelector(
+                  '#composer-submit-button, button[data-testid="send-button"], ' +
+                  'button[data-testid="submit-button"], button[type="submit"]'
+                );
+                if (exact && !exact.disabled &&
+                    exact.getAttribute('aria-disabled') !== 'true' &&
+                    exact.offsetParent !== null) {
+                  return exact;
+                }
+
                 const all = Array.from(
                   document.querySelectorAll('button, [role="button"]')
                 );
                 const byLabel = all.find(function(el) {
-                  return /send|发送|전송|보내기/i.test(labelOf(el))
+                  return /send|submit|ask|发送|전송|보내기|제출|질문하기/i.test(labelOf(el))
                     && !el.disabled
-                    && el.getAttribute('aria-disabled') !== 'true';
+                    && el.getAttribute('aria-disabled') !== 'true'
+                    && el.offsetParent !== null;
                 });
                 if (byLabel) return byLabel;
 
@@ -1451,11 +1490,11 @@ class MainActivity : AppCompatActivity() {
                 val result = JSONObject(decoded)
                 if (result.optBoolean("ok")) {
                     if (!isAgent) binding.promptInput.text?.clear()
-                    status("DeepSeek에 전송 중")
+                    status("${providerLabel()}에 전송 중")
                     uiHandler.postDelayed({ verifySubmitted(prompt, isAgent, attempt) }, 3500)
                 } else {
                     status("입력창을 찾지 못했습니다. 로그인 상태를 확인하세요.")
-                    toast("DeepSeek 입력창을 찾지 못했습니다.")
+                    toast("${providerLabel()} 입력창을 찾지 못했습니다.")
                     if (isAgent) stopAgent("입력창 없음")
                 }
             } catch (e: Exception) {
@@ -1469,7 +1508,11 @@ class MainActivity : AppCompatActivity() {
     private fun logPageState(reason: String) {
         val script = """
             (function() {
-              const nodes = document.querySelectorAll('.ds-markdown, [class*="markdown"]');
+              const nodes = document.querySelectorAll(
+                '.ds-markdown, [class*="markdown"], message-content, ' +
+                'model-response, [data-message-author-role="assistant"], ' +
+                '[data-qa="answer"], .prose'
+              );
               const body = (document.body ? document.body.innerText : '') || '';
               return JSON.stringify({
                 url: location.href,
@@ -1498,7 +1541,12 @@ class MainActivity : AppCompatActivity() {
     private fun verifySubmitted(prompt: String, isAgent: Boolean, attempt: Int) {
         val script = """
             (function() {
-              const input = document.querySelector('textarea')
+              const input = document.querySelector('#prompt-textarea')
+                || document.querySelector('textarea[placeholder*="Ask"]')
+                || document.querySelector('textarea[name="q"]')
+                || document.querySelector('div.ProseMirror[contenteditable="true"]')
+                || document.querySelector('rich-textarea .ql-editor[contenteditable="true"]')
+                || document.querySelector('textarea')
                 || document.querySelector('[contenteditable="true"]');
               const value = input
                 ? (input.value !== undefined ? input.value : (input.innerText || ''))
@@ -1776,7 +1824,7 @@ class MainActivity : AppCompatActivity() {
             '.ds-markdown, [class*="markdown"], message-content, ' +
             '.model-response-text, [class*="response-content"], ' +
             'model-response, .response-container, [data-response-index], ' +
-            '[data-message-author-role="assistant"], .prose'
+            '[data-message-author-role="assistant"], [data-qa="answer"], .prose'
           ));
           // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
           const nodes = all.filter(function(el) {
