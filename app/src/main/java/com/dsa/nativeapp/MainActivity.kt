@@ -302,7 +302,13 @@ class MainActivity : AppCompatActivity() {
             ===FILE: 저장소 기준 상대 경로===
             파일 전체 내용
             ===END===
-            2. 수정하는 파일도 일부가 아닌 전체 내용을 출력해. 생략 표시를 쓰지 마.
+            2. 작은 파일은 전체 내용을 출력해. 큰 파일(아래 소스가 잘려 제공된 파일)은 전체 재출력하지 말고 아래 PATCH 형식으로 바꿀 부분만 출력해. 찾기 부분은 제공된 소스에서 글자 그대로 복사해.
+            ===PATCH: 저장소 기준 상대 경로===
+            ---찾기---
+            기존 코드
+            ---바꾸기---
+            새 코드
+            ===END===
             3. CMD 블록은 쓰지 마. 저장소 탐색이나 파일 확인을 위한 명령도 금지야. 수정 대상 소스가 아래에 제공되니, 그걸 보고 수정된 파일을 ===FILE:=== 형식으로 바로 출력해.
             4. 설명은 한국어로 짧게 써.
             5. 앱 코드를 수정했으면 app/build.gradle.kts의 versionName을 0.01 올리고(예: 1.00 -> 1.01) versionCode도 1 올려서, 그 파일 전체를 함께 출력해.
@@ -701,6 +707,40 @@ class MainActivity : AppCompatActivity() {
 
         status("push 시작 · $owner/$repo · 파일 ${files.size}개")
         bg {
+            // PATCH 블록은 현재 파일에 적용해 전체 내용으로 바꿉니다.
+            val resolved = mutableListOf<FileBlockParser.FileBlock>()
+            for (file in files) {
+                if (!file.content.startsWith(FileBlockParser.PATCH_MARKER)) {
+                    resolved.add(file)
+                    continue
+                }
+                var current = client.fetchFileContent(owner, repo, file.path, branch)
+                if (current == null) {
+                    AppLog.log("PATCH 실패 · 현재 파일 없음 · ${file.path}")
+                    continue
+                }
+                var applied = 0
+                for (part in file.content.split("\u0001")) {
+                    val body = part.removePrefix(FileBlockParser.PATCH_MARKER)
+                    val sep = body.indexOf("\u0000")
+                    if (sep < 0) continue
+                    val find = body.substring(0, sep)
+                    val replace = body.substring(sep + 1)
+                    if (current!!.contains(find)) {
+                        current = current.replaceFirst(find, replace)
+                        applied++
+                    } else {
+                        AppLog.log("PATCH 찾기 실패 · ${file.path}")
+                    }
+                }
+                if (applied > 0) {
+                    AppLog.log("PATCH 적용 · ${file.path} · ${applied}곳")
+                    resolved.add(
+                        FileBlockParser.FileBlock(file.path, current!!)
+                    )
+                }
+            }
+            val files = resolved
             // 커밋 하나로 묶어 push해 Actions 빌드가 마지막 1개만 돌게 합니다.
             val result = client.putFiles(
                 owner, repo, branch,
