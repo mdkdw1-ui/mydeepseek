@@ -698,6 +698,37 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private fun extractVersionCode(gradleText: String): Int? {
+        return Regex("""versionCode\s*=\s*(\d+)""")
+            .find(gradleText)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    /**
+     * [content]의 버전을 [remoteGradle] 기준 다음 버전으로 올립니다.
+     * versionCode는 원격 값 +1, versionName은 원격 값에서 0.01 올립니다.
+     */
+    private fun bumpVersion(content: String, remoteGradle: String): String? {
+        val remoteCode = extractVersionCode(remoteGradle) ?: return null
+        var result = Regex("""(versionCode\s*=\s*)\d+""")
+            .replaceFirst(content) { it.groupValues[1] + (remoteCode + 1) }
+        val remoteName = Regex("""versionName\s*=\s*"(\d+)\.(\d+)"""")
+            .find(remoteGradle)
+        if (remoteName != null) {
+            val major = remoteName.groupValues[1].toInt()
+            val minor = remoteName.groupValues[2].toInt() + 1
+            val newName = if (minor >= 100) {
+                "${major + 1}.00"
+            } else {
+                "$major.${minor.toString().padStart(2, '0')}"
+            }
+            result = Regex("""(versionName\s*=\s*")\d+\.\d+(")""")
+                .replaceFirst(result) {
+                    it.groupValues[1] + newName + it.groupValues[2]
+                }
+        }
+        return result
+    }
+
     private fun pushFiles(
         files: List<FileBlockParser.FileBlock>,
         thenBuild: Boolean,
@@ -757,6 +788,44 @@ class MainActivity : AppCompatActivity() {
                         .show()
                 }
                 return@bg
+            }
+            // 제공자가 PATCH만 주고 버전 파일을 빠뜨리거나 옛 버전을 그대로
+            // 주면, 같은 버전으로 빌드돼 새 APK인지 구분이 안 됩니다.
+            // 앱 코드를 건드렸으면 버전을 여기서 직접 올립니다.
+            val gradlePath = "app/build.gradle.kts"
+            if (resolved.any { it.path.startsWith("app/src/") }) {
+                val remoteGradle =
+                    client.fetchFileContent(owner, repo, gradlePath, branch)
+                val remoteCode = remoteGradle?.let { extractVersionCode(it) }
+                if (remoteGradle != null && remoteCode != null) {
+                    val idx = resolved.indexOfFirst { it.path == gradlePath }
+                    if (idx >= 0) {
+                        val providedCode =
+                            extractVersionCode(resolved[idx].content)
+                        if (providedCode == null || providedCode <= remoteCode) {
+                            bumpVersion(resolved[idx].content, remoteGradle)
+                                ?.let { bumped ->
+                                    resolved[idx] = FileBlockParser.FileBlock(
+                                        gradlePath, bumped
+                                    )
+                                    AppLog.log(
+                                        "버전 자동 올림 · versionCode " +
+                                            "${remoteCode + 1}"
+                                    )
+                                }
+                        }
+                    } else {
+                        bumpVersion(remoteGradle, remoteGradle)?.let { bumped ->
+                            resolved.add(
+                                FileBlockParser.FileBlock(gradlePath, bumped)
+                            )
+                            AppLog.log(
+                                "버전 파일 자동 추가 · versionCode " +
+                                    "${remoteCode + 1}"
+                            )
+                        }
+                    }
+                }
             }
             val files = resolved
             // 커밋 하나로 묶어 push해 Actions 빌드가 마지막 1개만 돌게 합니다.
