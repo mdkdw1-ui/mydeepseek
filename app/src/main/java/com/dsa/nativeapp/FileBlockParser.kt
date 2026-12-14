@@ -114,6 +114,10 @@ object FileBlockParser {
         if (path.contains(" ")) return null
         if (!path.contains(".") && !path.contains("/")) return null
         if (path.any { it in '가'..'힣' }) return null
+        // build.gradle.kt 같은 오타 경로는 올바른 이름으로 고쳐 올립니다.
+        if (path.endsWith(".gradle.kt")) {
+            path = path.removeSuffix(".kt") + ".kts"
+        }
         return path
     }
 
