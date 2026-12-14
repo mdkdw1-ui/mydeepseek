@@ -1657,7 +1657,9 @@ class MainActivity : AppCompatActivity() {
               function findSend() {
                 const exact = document.querySelector(
                   '#composer-submit-button, button[data-testid="send-button"], ' +
-                  'button[data-testid="submit-button"], button[type="submit"]'
+                  'button[data-testid="submit-button"], button[type="submit"], ' +
+                  'button.send-button, button[aria-label*="보내기"], ' +
+                  'button[aria-label*="전송"], button[aria-label*="Send"]'
                 );
                 if (exact && !exact.disabled &&
                     exact.getAttribute('aria-disabled') !== 'true' &&
@@ -1670,6 +1672,7 @@ class MainActivity : AppCompatActivity() {
                 );
                 const byLabel = all.find(function(el) {
                   return /send|submit|ask|发送|전송|보내기|제출|질문하기/i.test(labelOf(el))
+                    && !/공유|share|내보내기|export|더보기|more|옵션|options|메뉴|menu/i.test(labelOf(el))
                     && !el.disabled
                     && el.getAttribute('aria-disabled') !== 'true'
                     && el.offsetParent !== null;
@@ -1684,7 +1687,7 @@ class MainActivity : AppCompatActivity() {
                   const clickables = Array.from(
                     node.querySelectorAll('button, [role="button"]')
                   ).filter(function(el) {
-                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload|stop|중지|停止|마이크|mic|도구|tools|모델|model/i.test(labelOf(el))
+                    return !/deepthink|深度思考|search|搜索|联网|attach|附件|upload|stop|중지|停止|마이크|mic|도구|tools|모델|model|공유|share|내보내기|export|더보기|more|옵션|options|메뉴|menu|대화/i.test(labelOf(el))
                       && !el.disabled
                       && el.getAttribute('aria-disabled') !== 'true'
                       && el.offsetParent !== null;
@@ -1695,6 +1698,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 return null;
               }
+
+              // 대화 공유 같은 메뉴가 열려 있으면 먼저 닫습니다.
+              document.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Escape', code: 'Escape', keyCode: 27, which: 27,
+                bubbles: true
+              }));
 
               let tries = 0;
               function attemptSend() {
