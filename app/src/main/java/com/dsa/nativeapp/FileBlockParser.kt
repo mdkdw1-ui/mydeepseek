@@ -60,11 +60,10 @@ object FileBlockParser {
             } else {
                 text.length
             }
-            var body = text.substring(contentStart, contentEnd)
-            END_REGEX.find(body)?.let { end ->
-                body = body.substring(0, end.range.first)
-            }
-            // 한 PATCH 블록 안에 찾기/바꾸기 쌍이 여러 개일 수 있습니다.
+            val body = text.substring(contentStart, contentEnd)
+            // 한 PATCH 블록 안에 찾기/바꾸기 쌍이 여러 개일 수 있고,
+            // 쌍마다 ===END===가 붙을 수도 있습니다. 그래서 본문 전체를
+            // 첫 END에서 자르지 않고, 쌍마다 바꾸기 부분만 END에서 자릅니다.
             val segments = body.split("---찾기---").drop(1)
             for (segment in segments) {
                 val replaceMark = segment.indexOf("---바꾸기---")
@@ -72,9 +71,15 @@ object FileBlockParser {
                 val find = stripCodeFence(
                     segment.substring(0, replaceMark).trim('\n', '\r')
                 )
-                val replace = stripCodeFence(
+                var replaceRaw =
                     segment.substring(replaceMark + "---바꾸기---".length)
-                        .trim('\n', '\r')
+                END_REGEX.find(replaceRaw)?.let { end ->
+                    replaceRaw = replaceRaw.substring(0, end.range.first)
+                }
+                // END 없이 DONE으로 끝난 경우만 마지막 줄을 걷어냅니다.
+                val replace = stripCodeFence(
+                    replaceRaw.trim('\n', '\r')
+                        .replace(Regex("""\n\s*DONE\s*$"""), "")
                 )
                 if (find.isBlank()) continue
                 result.add(
