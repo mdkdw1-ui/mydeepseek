@@ -57,8 +57,19 @@ class MainActivity : AppCompatActivity() {
     private var currentProvider = "deepseek"
     private var agentStartProvider = "deepseek"
     private var lastAgentPrompt = ""
-    // 이번 턴 프롬프트에서 한도가 확인된 제공자. 같은 곳으로 되돌아가지 않게 합니다.
-    private val limitTriedProviders = mutableSetOf<String>()
+    // 한도가 확인된 제공자와 그 시각. 턴이 바뀌어도 60분간은 같은 곳으로
+    // 되돌아가지 않습니다. 예전 코드는 턴마다 이 기록을 지워서, Gemini·ChatGPT
+    // 한도 뒤 두 턴쯤 지나면 같은 작업 안에서 또 그쪽으로 보냈습니다.
+    private val limitTriedProviders = mutableMapOf<String, Long>()
+
+    private fun isLimitCooling(provider: String): Boolean {
+        val hitAt = limitTriedProviders[provider] ?: return false
+        if (System.currentTimeMillis() - hitAt >= LIMIT_COOLDOWN_MS) {
+            limitTriedProviders.remove(provider)
+            return false
+        }
+        return true
+    }
     private var pendingProviderSend: (() -> Unit)? = null
     private var correctionNeeded = false
     private var reloadedWhileWaiting = false
@@ -90,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_AGENT_TURNS = 5
         private const val MAX_WAIT_SECONDS = 900
         private const val MAX_FIX_ATTEMPTS = 3
+        private const val LIMIT_COOLDOWN_MS = 60L * 60L * 1000L
         private const val TERMUX_PERMISSION = "com.termux.permission.RUN_COMMAND"
         private const val REQUEST_TERMUX_PERMISSION = 1001
         private const val REQUEST_NOTIFICATION_PERMISSION = 1002
@@ -390,7 +402,6 @@ class MainActivity : AppCompatActivity() {
         lastCaptured = ""
         stableCount = 0
         reloadedWhileWaiting = false
-        limitTriedProviders.clear()
         lastAgentPrompt = prompt
         val provider = chooseProviderForTurn(agentTurn)
         status(
@@ -452,13 +463,14 @@ class MainActivity : AppCompatActivity() {
                     // 오늘 한도인 DeepSeek로는 되돌아가지 않습니다. 예전 코드는
                     // Gemini·ChatGPT 한도 때 무조건 DeepSeek로 돌아가, 양쪽 다
                     // 한도면 서로 오가기만 하고 ChatGPT 차례가 오지 않았습니다.
-                    limitTriedProviders.add(currentProvider)
+                    limitTriedProviders[currentProvider] =
+                        System.currentTimeMillis()
                     val order = listOf("deepseek", "gemini", "chatgpt")
                     val start = order.indexOf(currentProvider).coerceAtLeast(0)
                     val nextProvider = (1..order.size)
                         .map { order[(start + it) % order.size] }
                         .firstOrNull { candidate ->
-                            candidate !in limitTriedProviders &&
+                            !isLimitCooling(candidate) &&
                                 !(candidate == "deepseek" &&
                                     settings.deepseekLimitedDate == today())
                         }
@@ -1566,7 +1578,12 @@ class MainActivity : AppCompatActivity() {
      * DeepSeek 한도가 걸린 날은 DeepSeek만 제외합니다.
      */
     private fun chooseProviderForTurn(turn: Int): String {
-        if (settings.providerMode in PROVIDERS) return settings.providerMode
+        // 수동 선택이어도 방금 한도가 확인된 곳으로는 다시 보내지 않습니다.
+        if (settings.providerMode in PROVIDERS &&
+            !isLimitCooling(settings.providerMode)
+        ) {
+            return settings.providerMode
+        }
 
         val startIndex = PROVIDERS.indexOf(agentStartProvider).coerceAtLeast(0)
         val rotated = PROVIDERS.drop(startIndex) + PROVIDERS.take(startIndex)
@@ -1576,6 +1593,9 @@ class MainActivity : AppCompatActivity() {
         if (settings.deepseekLimitedDate == today()) {
             rotation = rotation.filter { it != "deepseek" }
         }
+        // 한도 쿨다운 중인 곳은 턴이 바뀌어도 건너뜁니다.
+        val available = rotation.filter { !isLimitCooling(it) }
+        if (available.isNotEmpty()) rotation = available
         if (rotation.isEmpty()) rotation = listOf("gemini")
         return rotation[turn % rotation.size]
     }
