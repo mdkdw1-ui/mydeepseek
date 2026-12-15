@@ -74,6 +74,11 @@ class MainActivity : AppCompatActivity() {
     private var correctionNeeded = false
     private var reloadedWhileWaiting = false
     private var stableCount = 0
+    // ChatGPT "계정이 변경되었습니다" 오류의 다시 시도 클릭 횟수와 마지막
+    // 클릭 시점(폴링 시도 번호). 응답 읽기 스크립트 안에서 매초 누르면
+    // 같은 메시지가 여러 번 재전송될 수 있어, 횟수와 간격을 제한합니다.
+    private var accountRetryCount = 0
+    private var lastAccountRetryAttempt = -100
     private var currentTask = ""
     private var agentInstruction = ""
     private val transcript = StringBuilder()
@@ -433,6 +438,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun pollResponse(attempt: Int) {
         if (!agentRunning) return
+        if (attempt == 0) {
+            accountRetryCount = 0
+            lastAccountRetryAttempt = -100
+        }
         if (attempt >= MAX_WAIT_SECONDS) {
             finishAgent(
                 "응답 시간 초과",
@@ -455,15 +464,43 @@ class MainActivity : AppCompatActivity() {
                 val isNew = text.isNotBlank() && text != baselineText &&
                     !looksLikePrompt
 
-                if (result.optBoolean("accountChanged") && !isNew &&
-                    attempt % 15 == 0
+                // 계정 변경 오류는 다시 시도를 최대 3번, 15초 간격으로만
+                // 누릅니다. 예전 코드는 응답을 읽을 때마다(매초) 눌러 같은
+                // 메시지가 여러 번 재전송될 수 있었고, 전송 전 기준 응답을
+                // 읽을 때도 눌러 옛 메시지가 다시 보내질 수 있었습니다.
+                val accountChanged = result.optBoolean("accountChanged")
+                if (accountChanged && !isNew && accountRetryCount < 3 &&
+                    attempt >= 10 &&
+                    attempt - lastAccountRetryAttempt >= 15
                 ) {
-                    AppLog.log(
-                        "계정 변경 오류 감지 · 다시 시도 버튼을 눌렀습니다"
-                    )
+                    lastAccountRetryAttempt = attempt
+                    accountRetryCount++
+                    val retryNo = accountRetryCount
+                    runJs(ACCOUNT_RETRY_SCRIPT) { retryDecoded ->
+                        val clicked = try {
+                            JSONObject(retryDecoded).optBoolean("clicked")
+                        } catch (e: Exception) {
+                            false
+                        }
+                        AppLog.log(
+                            if (clicked) {
+                                "계정 변경 오류 · 다시 시도 클릭 $retryNo/3"
+                            } else {
+                                "계정 변경 오류 · 다시 시도 버튼 없음 $retryNo/3"
+                            }
+                        )
+                    }
                 }
-                if (result.optBoolean("limitHit") && attempt >= 10 && !isNew) {
-                    if (currentProvider == "deepseek") {
+                // 다시 시도를 다 써도 응답이 없으면 900초를 기다리지 않고
+                // 한도 때처럼 다음 제공자로 넘어가 다시 보냅니다.
+                val accountRetryExhausted = accountChanged && !isNew &&
+                    accountRetryCount >= 3 &&
+                    attempt - lastAccountRetryAttempt >= 30
+                val limitHit = result.optBoolean("limitHit")
+                if ((limitHit && attempt >= 10 || accountRetryExhausted) &&
+                    !isNew
+                ) {
+                    if (limitHit && currentProvider == "deepseek") {
                         settings.deepseekLimitedDate = today()
                     }
                     // 현재 제공자 다음 순서로 넘어갑니다. 이미 한도가 확인된 곳과
@@ -481,21 +518,26 @@ class MainActivity : AppCompatActivity() {
                                 !(candidate == "deepseek" &&
                                     settings.deepseekLimitedDate == today())
                         }
+                    val reason = if (accountRetryExhausted && !limitHit) {
+                        "계정 변경 오류"
+                    } else {
+                        "한도"
+                    }
                     if (nextProvider == null) {
-                        AppLog.log("모든 제공자 한도 · 에이전트를 멈춥니다")
+                        AppLog.log("모든 제공자 $reason · 에이전트를 멈춥니다")
                         finishAgent(
-                            "모든 제공자 한도 도달",
+                            "모든 제공자 $reason 도달",
                             if (transcript.isNotEmpty()) saveTranscript() else null
                         )
                         handlePendingBlocks()
                         return@runJs
                     }
                     AppLog.log(
-                        "${providerLabel(currentProvider)} 한도 감지 · " +
+                        "${providerLabel(currentProvider)} $reason 감지 · " +
                             "${providerLabel(nextProvider)}부터 돌아갑니다"
                     )
-                    status("한도 감지 · ${providerLabel(nextProvider)}로 전환해 다시 보냅니다")
-                    toast("한도 도달 · ${providerLabel(nextProvider)}로 전환합니다")
+                    status("$reason 감지 · ${providerLabel(nextProvider)}로 전환해 다시 보냅니다")
+                    toast("$reason 도달 · ${providerLabel(nextProvider)}로 전환합니다")
                     agentStartProvider = nextProvider
                     switchProvider(
                         nextProvider,
@@ -2231,6 +2273,17 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private val ACCOUNT_RETRY_SCRIPT = """
+        (function() {
+          const retry = Array.from(document.querySelectorAll('button'))
+            .find(function (button) {
+              return /다시 시도|retry/i.test(button.innerText || '');
+            });
+          if (retry) retry.click();
+          return JSON.stringify({clicked: !!retry});
+        })();
+    """.trimIndent()
+
     private val RESPONSE_SCRIPT = """
         (function() {
           const all = Array.from(document.querySelectorAll(
@@ -2307,13 +2360,8 @@ class MainActivity : AppCompatActivity() {
             .test(body.slice(-3000));
           const accountChanged =
             /계정이 변경되었습니다|account has changed/i.test(body.slice(-3000));
-          if (accountChanged) {
-            const retry = Array.from(document.querySelectorAll('button'))
-              .find(function (button) {
-                return /다시 시도|retry/i.test(button.innerText || '');
-              });
-            if (retry) retry.click();
-          }
+          // 여기서는 읽기만 합니다. 다시 시도 클릭은 횟수·간격을 제한하는
+          // ACCOUNT_RETRY_SCRIPT로 따로 합니다.
           return JSON.stringify({
             text: text,
             generating: generating,
