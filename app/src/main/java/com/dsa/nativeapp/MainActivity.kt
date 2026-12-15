@@ -61,6 +61,10 @@ class MainActivity : AppCompatActivity() {
     // 되돌아가지 않습니다. 예전 코드는 턴마다 이 기록을 지워서, Gemini·ChatGPT
     // 한도 뒤 두 턴쯤 지나면 같은 작업 안에서 또 그쪽으로 보냈습니다.
     private val limitTriedProviders = mutableMapOf<String, Long>()
+    // 이번 프롬프트에서 무응답·계정 오류로 이미 넘어간 제공자. 한도가
+    // 아니므로 60분 쿨다운에 넣지 않고, 같은 프롬프트를 세 곳 모두에
+    // 보내 봤으면 멈추는 데만 씁니다. 새 턴이 시작되면 비웁니다.
+    private val noResponseTriedProviders = mutableSetOf<String>()
 
     private fun isLimitCooling(provider: String): Boolean {
         val hitAt = limitTriedProviders[provider] ?: return false
@@ -407,6 +411,7 @@ class MainActivity : AppCompatActivity() {
         lastCaptured = ""
         stableCount = 0
         reloadedWhileWaiting = false
+        noResponseTriedProviders.clear()
         lastAgentPrompt = prompt
         val provider = chooseProviderForTurn(agentTurn)
         status(
@@ -499,7 +504,13 @@ class MainActivity : AppCompatActivity() {
                 val limitHit = result.optBoolean("limitHit")
                 // 응답 블록이 안 잡혀 120초 넘게 빈 응답이면
                 // 900초를 기다리지 않고 다음 제공자로 넘어갑니다.
-                val noResponse = attempt >= 120 && !generating && !isNew
+                // DeepSeek는 180초 새로고침을 먼저 해 볼 수 있게 240초까지
+                // 기다립니다. 120초에 바로 넘어가면 새로고침 코드에 영원히
+                // 닿지 못했습니다.
+                val noResponseLimit =
+                    if (currentProvider == "deepseek") 240 else 120
+                val noResponse = attempt >= noResponseLimit &&
+                    !generating && !isNew
                 if ((limitHit && attempt >= 10 || accountRetryExhausted ||
                         noResponse) && !isNew
                 ) {
@@ -510,14 +521,23 @@ class MainActivity : AppCompatActivity() {
                     // 오늘 한도인 DeepSeek로는 되돌아가지 않습니다. 예전 코드는
                     // Gemini·ChatGPT 한도 때 무조건 DeepSeek로 돌아가, 양쪽 다
                     // 한도면 서로 오가기만 하고 ChatGPT 차례가 오지 않았습니다.
-                    limitTriedProviders[currentProvider] =
-                        System.currentTimeMillis()
+                    // 60분 쿨다운은 실제 한도가 확인됐을 때만 겁니다.
+                    // 무응답·계정 오류까지 한도로 기록하면, 응답 블록을
+                    // 못 잡은 것뿐인데도 그 제공자를 한 시간 동안 수동
+                    // 선택까지 포함해 못 쓰게 막아 버립니다.
+                    if (limitHit) {
+                        limitTriedProviders[currentProvider] =
+                            System.currentTimeMillis()
+                    } else {
+                        noResponseTriedProviders.add(currentProvider)
+                    }
                     val order = listOf("deepseek", "gemini", "chatgpt")
                     val start = order.indexOf(currentProvider).coerceAtLeast(0)
                     val nextProvider = (1..order.size)
                         .map { order[(start + it) % order.size] }
                         .firstOrNull { candidate ->
                             !isLimitCooling(candidate) &&
+                                candidate !in noResponseTriedProviders &&
                                 !(candidate == "deepseek" &&
                                     settings.deepseekLimitedDate == today())
                         }
