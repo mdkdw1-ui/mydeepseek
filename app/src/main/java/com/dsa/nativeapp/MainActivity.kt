@@ -455,6 +455,13 @@ class MainActivity : AppCompatActivity() {
                 val isNew = text.isNotBlank() && text != baselineText &&
                     !looksLikePrompt
 
+                if (result.optBoolean("accountChanged") && !isNew &&
+                    attempt % 15 == 0
+                ) {
+                    AppLog.log(
+                        "계정 변경 오류 감지 · 다시 시도 버튼을 눌렀습니다"
+                    )
+                }
                 if (result.optBoolean("limitHit") && attempt >= 10 && !isNew) {
                     if (currentProvider == "deepseek") {
                         settings.deepseekLimitedDate = today()
@@ -2298,11 +2305,21 @@ class MainActivity : AppCompatActivity() {
           const body = (document.body ? document.body.innerText : '') || '';
           const limitHit = /사용 한도|한도에 도달|서버 과부하|rate limit|usage limit|overloaded|too many requests/i
             .test(body.slice(-3000));
+          const accountChanged =
+            /계정이 변경되었습니다|account has changed/i.test(body.slice(-3000));
+          if (accountChanged) {
+            const retry = Array.from(document.querySelectorAll('button'))
+              .find(function (button) {
+                return /다시 시도|retry/i.test(button.innerText || '');
+              });
+            if (retry) retry.click();
+          }
           return JSON.stringify({
             text: text,
             generating: generating,
             count: nodes.length,
-            limitHit: limitHit
+            limitHit: limitHit,
+            accountChanged: accountChanged
           });
         })();
     """.trimIndent()
