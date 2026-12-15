@@ -511,14 +511,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 lastCaptured = text
 
-                val hasDone = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(text)
+                // DONE은 마지막 줄 단독일 때만 완료로 봅니다. 설명 문장 속
+                // DONE 언급까지 완료로 보면 생성 중인 조각을 받아 버립니다.
+                val hasDone = isDoneText(text)
                 val waitedEnough = attempt >= 20 || hasDone
                 // 생성중 표시가 안 꺼져도 내용이 오래 그대로면 완료로 봅니다.
                 val meaningful = text.length >= 80 || hasDone ||
                     text.contains("PATCH:") || text.contains("FILE:")
-                val stableDone = meaningful && stableCount >= 6 &&
-                    (!generating || stableCount >= 30 || hasDone)
+                // 80자 미만 짧은 완료 응답(거부·질문 등)은 meaningful이
+                // 영원히 false라 900초를 다 기다렸습니다. 생성중이 아니고
+                // 30초 안정됐으면 짧아도 완료로 봅니다.
+                val stableDone = stableCount >= 6 &&
+                    (!generating || stableCount >= 30 || hasDone) &&
+                    (meaningful || (!generating && stableCount >= 30))
                 if (isNew && stableDone && waitedEnough) {
                     onAgentResponse(text)
                 } else {
@@ -561,7 +566,7 @@ class MainActivity : AppCompatActivity() {
         }
         pendingCmds.addAll(FileBlockParser.parseCmds(text))
 
-        val done = Regex("\\bDONE\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        val done = isDoneText(text)
         AppLog.log(
             "${providerLabel(currentProvider)} 응답 ${agentTurn}턴 수신 · ${text.length}자 · " +
                 "파일 ${pendingFiles.size}개 · 명령 ${pendingCmds.size}개 · DONE=$done"
@@ -784,6 +789,35 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
+    /** DONE은 응답 마지막 비어 있지 않은 줄이 단독 DONE일 때만 인정합니다. */
+    private fun isDoneText(text: String): Boolean =
+        text.lines().lastOrNull { it.isNotBlank() }
+            ?.trim()?.equals("DONE", ignoreCase = true) == true
+
+    /**
+     * FILE/PATCH/END 블록 마커나 찾기/바꾸기 구분선이 본문에 섞였는지 봅니다.
+     * DSA 자기 프롬프트 템플릿 줄은 자기 자신을 수정할 때 정당하게 들어갈 수
+     * 있어 정확히 그 줄만 허용합니다.
+     */
+    private fun containsBlockMarker(content: String): Boolean {
+        val allowed = setOf(
+            "===FILE: 저장소 기준 상대 경로===",
+            "===PATCH: 저장소 기준 상대 경로===",
+            "===END==="
+        )
+        // 찾기/바꾸기 구분선은 DSA 프롬프트 템플릿 안에 있을 때만 정당합니다.
+        val isPromptTemplate =
+            content.contains("===PATCH: 저장소 기준 상대 경로===")
+        val marker = Regex("^={1,3}(FILE|PATCH|END)[:=]|^---END={1,3}")
+        return content.lines().any { line ->
+            val trimmed = line.trim()
+            trimmed !in allowed &&
+                (marker.containsMatchIn(trimmed) ||
+                    ((trimmed == "---찾기---" || trimmed == "---바꾸기---") &&
+                        !isPromptTemplate))
+        }
+    }
+
     private fun pushFiles(
         files: List<FileBlockParser.FileBlock>,
         thenBuild: Boolean,
@@ -801,6 +835,13 @@ class MainActivity : AppCompatActivity() {
             var patchFailed = 0
             for (file in files) {
                 if (!file.content.startsWith(FileBlockParser.PATCH_MARKER)) {
+                    // v2.47 가드는 .kt PATCH 교체부만 봐서, 같은 마커 오염이
+                    // FILE 블록이나 .kts/.xml PATCH로 오면 그대로 push됐습니다.
+                    if (containsBlockMarker(file.content)) {
+                        AppLog.log("FILE 거부 · 블록 마커 섞임 · ${file.path}")
+                        patchFailed++
+                        continue
+                    }
                     resolved.add(file)
                     continue
                 }
@@ -817,15 +858,10 @@ class MainActivity : AppCompatActivity() {
                     if (sep < 0) continue
                     val find = body.substring(0, sep)
                     val replace = body.substring(sep + 1)
-                    if (file.path.endsWith(".kt") &&
-                        (replace.contains("signingConfigs") ||
-                            replace.contains("implementation(\"") ||
-                            replace.contains("---찾기---") ||
-                            replace.contains("---바꾸기---") ||
-                            Regex("(?m)^\\s*={1,3}(FILE|PATCH|END)[:=]")
-                                .containsMatchIn(replace) ||
-                            Regex("(?m)^\\s*---END={1,3}")
-                                .containsMatchIn(replace))
+                    if (containsBlockMarker(replace) ||
+                        (file.path.endsWith(".kt") &&
+                            (replace.contains("signingConfigs") ||
+                                replace.contains("implementation(\"")))
                     ) {
                         AppLog.log("PATCH 거부 · 다른 파일 내용 섞임 · ${file.path}")
                         patchFailed++
