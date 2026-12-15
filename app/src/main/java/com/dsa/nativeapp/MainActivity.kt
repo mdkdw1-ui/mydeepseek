@@ -497,8 +497,11 @@ class MainActivity : AppCompatActivity() {
                     accountRetryCount >= 3 &&
                     attempt - lastAccountRetryAttempt >= 30
                 val limitHit = result.optBoolean("limitHit")
-                if ((limitHit && attempt >= 10 || accountRetryExhausted) &&
-                    !isNew
+                // 응답 블록이 안 잡혀 120초 넘게 빈 응답이면
+                // 900초를 기다리지 않고 다음 제공자로 넘어갑니다.
+                val noResponse = attempt >= 120 && !generating && !isNew
+                if ((limitHit && attempt >= 10 || accountRetryExhausted ||
+                        noResponse) && !isNew
                 ) {
                     if (limitHit && currentProvider == "deepseek") {
                         settings.deepseekLimitedDate = today()
@@ -518,10 +521,10 @@ class MainActivity : AppCompatActivity() {
                                 !(candidate == "deepseek" &&
                                     settings.deepseekLimitedDate == today())
                         }
-                    val reason = if (accountRetryExhausted && !limitHit) {
-                        "계정 변경 오류"
-                    } else {
-                        "한도"
+                    val reason = when {
+                        noResponse && !limitHit -> "무응답"
+                        accountRetryExhausted && !limitHit -> "계정 변경 오류"
+                        else -> "한도"
                     }
                     if (nextProvider == null) {
                         AppLog.log("모든 제공자 $reason · 에이전트를 멈춥니다")
