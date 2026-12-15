@@ -877,17 +877,28 @@ class MainActivity : AppCompatActivity() {
                         val findLines = find.lines()
                             .map { it.trim() }.filter { it.isNotEmpty() }
                         var startAt = -1
+                        var endAt = -1
                         if (findLines.isNotEmpty()) {
-                            for (i in 0..curLines.size - findLines.size) {
-                                var ok = true
-                                for (j in findLines.indices) {
-                                    if (curLines[i + j].trim() != findLines[j]) {
-                                        ok = false
-                                        break
+                            // 현재 파일 쪽 빈 줄은 건너뛰고 찾습니다.
+                            // 제공된 소스에 빈 줄이 끼어 찾기 부분이
+                            // 어긋나는 경우가 반복됐습니다.
+                            for (i in curLines.indices) {
+                                if (curLines[i].trim() != findLines[0]) continue
+                                var j = 0
+                                var k = i
+                                while (k < curLines.size && j < findLines.size) {
+                                    val line = curLines[k].trim()
+                                    if (line.isEmpty()) {
+                                        k++
+                                        continue
                                     }
+                                    if (line != findLines[j]) break
+                                    j++
+                                    k++
                                 }
-                                if (ok) {
+                                if (j == findLines.size) {
                                     startAt = i
+                                    endAt = k
                                     break
                                 }
                             }
@@ -907,13 +918,16 @@ class MainActivity : AppCompatActivity() {
                                 if (line.isBlank()) line
                                 else indent + line.drop(minIndent)
                             }
-                            repeat(findLines.size) { curLines.removeAt(startAt) }
+                            repeat(endAt - startAt) { curLines.removeAt(startAt) }
                             curLines.addAll(startAt, replaceLines)
                             current = curLines.joinToString("\n")
                             applied++
                             AppLog.log("PATCH 공백 무시 적용 · ${file.path}")
                         } else {
-                            AppLog.log("PATCH 찾기 실패 · ${file.path}")
+                            AppLog.log(
+                                "PATCH 찾기 실패 · ${file.path} · 찾기 첫 줄: " +
+                                    (findLines.firstOrNull() ?: "").take(80)
+                            )
                             patchFailed++
                         }
                     }
