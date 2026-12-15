@@ -820,7 +820,12 @@ class MainActivity : AppCompatActivity() {
                     if (file.path.endsWith(".kt") &&
                         (replace.contains("signingConfigs") ||
                             replace.contains("implementation(\"") ||
-                            replace.contains("---찾기---"))
+                            replace.contains("---찾기---") ||
+                            replace.contains("---바꾸기---") ||
+                            Regex("(?m)^\\s*={1,3}(FILE|PATCH|END)[:=]")
+                                .containsMatchIn(replace) ||
+                            Regex("(?m)^\\s*---END={1,3}")
+                                .containsMatchIn(replace))
                     ) {
                         AppLog.log("PATCH 거부 · 다른 파일 내용 섞임 · ${file.path}")
                         patchFailed++
