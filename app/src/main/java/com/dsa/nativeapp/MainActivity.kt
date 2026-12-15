@@ -296,6 +296,11 @@ class MainActivity : AppCompatActivity() {
         updateBackgroundWork()
         agentTurn = 0
         agentStartProvider = currentProvider
+        // 무응답 기록은 작업 단위로만 유지합니다. 턴마다 지우면
+        // 무응답으로 넘어간 제공자를 바로 다음 턴에 다시 골라
+        // 120초를 또 기다립니다. 새 작업에서는 지우므로 수동
+        // 선택까지 오래 막는 일은 없습니다.
+        noResponseTriedProviders.clear()
         currentTask = task
         agentInstruction = task
         transcript.setLength(0)
@@ -411,7 +416,6 @@ class MainActivity : AppCompatActivity() {
         lastCaptured = ""
         stableCount = 0
         reloadedWhileWaiting = false
-        noResponseTriedProviders.clear()
         lastAgentPrompt = prompt
         val provider = chooseProviderForTurn(agentTurn)
         status(
@@ -1723,8 +1727,18 @@ class MainActivity : AppCompatActivity() {
             rotation = rotation.filter { it != "deepseek" }
         }
         // 한도 쿨다운 중인 곳은 턴이 바뀌어도 건너뜁니다.
-        val available = rotation.filter { !isLimitCooling(it) }
-        if (available.isNotEmpty()) rotation = available
+        // 이번 작업에서 무응답·계정 오류였던 곳도 작업 안에서는
+        // 다시 고르지 않습니다(60분 쿨다운은 아닙니다).
+        val available = rotation.filter {
+            !isLimitCooling(it) && it !in noResponseTriedProviders
+        }
+        if (available.isNotEmpty()) {
+            rotation = available
+        } else if (rotation.any { !isLimitCooling(it) }) {
+            // 전부 무응답 기록에 있으면 기록을 비우고 다시 허용합니다.
+            noResponseTriedProviders.clear()
+            rotation = rotation.filter { !isLimitCooling(it) }
+        }
         if (rotation.isEmpty()) rotation = listOf("gemini")
         return rotation[turn % rotation.size]
     }
