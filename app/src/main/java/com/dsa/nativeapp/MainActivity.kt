@@ -515,7 +515,9 @@ class MainActivity : AppCompatActivity() {
                     .containsMatchIn(text)
                 val waitedEnough = attempt >= 20 || hasDone
                 // 생성중 표시가 안 꺼져도 내용이 오래 그대로면 완료로 봅니다.
-                val stableDone = stableCount >= 6 &&
+                val meaningful = text.length >= 80 || hasDone ||
+                    text.contains("PATCH:") || text.contains("FILE:")
+                val stableDone = meaningful && stableCount >= 6 &&
                     (!generating || stableCount >= 30 || hasDone)
                 if (isNew && stableDone && waitedEnough) {
                     onAgentResponse(text)
@@ -1692,18 +1694,36 @@ class MainActivity : AppCompatActivity() {
 
               // execCommand insertText가 React/contenteditable에 가장 확실하게 들어갑니다.
               let inserted = false;
-              try {
-                document.execCommand('selectAll', false, null);
+              if (location.hostname.indexOf('chatgpt.com') !== -1 &&
+                  input.tagName !== 'TEXTAREA') {
+                // ChatGPT 입력창은 나눠 넣으면 React가 다시 그려지며
+                // 내용이 사라집니다. 한 번에 넣고 input 이벤트를 보냅니다.
+                input.focus();
+                input.innerText = text;
+                const range = document.createRange();
+                range.selectNodeContents(input);
+                range.collapse(false);
+                const selection = window.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+                input.dispatchEvent(new InputEvent('input', {
+                  bubbles: true, inputType: 'insertText', data: text
+                }));
                 inserted = true;
-                for (let i = 0; i < text.length; i += 6000) {
-                  if (!document.execCommand(
-                        'insertText', false, text.slice(i, i + 6000))) {
-                    inserted = false;
-                    break;
+              } else {
+                try {
+                  document.execCommand('selectAll', false, null);
+                  inserted = true;
+                  for (let i = 0; i < text.length; i += 6000) {
+                    if (!document.execCommand(
+                          'insertText', false, text.slice(i, i + 6000))) {
+                      inserted = false;
+                      break;
+                    }
                   }
+                } catch (e) {
+                  inserted = false;
                 }
-              } catch (e) {
-                inserted = false;
               }
               const current = input.tagName === 'TEXTAREA'
                 ? input.value
@@ -1806,7 +1826,7 @@ class MainActivity : AppCompatActivity() {
                   key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
                 }));
               }
-              setTimeout(attemptSend, 400);
+              setTimeout(attemptSend, location.hostname.indexOf('chatgpt.com') !== -1 ? 1500 : 400);
               return JSON.stringify({ok:true});
             })();
         """.trimIndent()
