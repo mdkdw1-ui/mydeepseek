@@ -2351,6 +2351,24 @@ class MainActivity : AppCompatActivity() {
             }
           }
           const bodyText = (document.body ? document.body.innerText : '') || '';
+          // ChatGPT 모바일 웹은 응답 블록이 0개인데 본문에 PATCH가
+          // 그대로 있습니다. 마지막 PATCH/FILE 헤더부터를 답변으로 봅니다.
+          if (nodes.length === 0 && bodyText) {
+            const patchIdx = Math.max(
+              bodyText.lastIndexOf('===PATCH:'),
+              bodyText.lastIndexOf('===FILE:')
+            );
+            if (patchIdx >= 0) {
+              let sliced = bodyText.slice(patchIdx);
+              const footers3 = ['ChatGPT는 실수할 수 있습니다', '최신 응답',
+                'Gemini는 AI이며', '대화 공유', 'Docs로 내보내기'];
+              for (const footer of footers3) {
+                const cut = sliced.indexOf(footer);
+                if (cut >= 0) sliced = sliced.slice(0, cut);
+              }
+              text = sliced.trim();
+            }
+          }
           const promptEcho = text.includes('versionCode를 현재보다') ||
             text.includes('===FILE: 저장소');
           if ((text.trim().length < 30 || promptEcho) && bodyText) {
