@@ -20,8 +20,8 @@ android {
         applicationId = "com.dsa.nativeapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 254
-        versionName = "2.54"
+        versionCode = 255
+        versionName = "2.55"
     }
 
     signingConfigs {

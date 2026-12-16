@@ -50,17 +50,27 @@ object FileBlockParser {
     fun parseFiles(text: String): List<FileBlock> {
         val result = mutableListOf<FileBlock>()
         val patchStarts = PATCH_START_REGEX.findAll(text).toList()
+        val fileStarts = FILE_START_REGEX.findAll(text).toList()
+        // END가 빠진 블록이 다음 블록(종류 무관) 헤더까지 삼키지 않게,
+        // 유효한 경로를 가진 가장 가까운 다음 헤더에서 본문을 자릅니다.
+        // 프롬프트 템플릿 헤더(한글·공백 경로)는 경계로 치지 않습니다.
+        fun isValidHeader(m: MatchResult): Boolean {
+            val raw = m.groupValues[1].trim().trim('`', '"', '\'')
+            val cand = PATH_REGEX.find(raw)?.value ?: raw
+            return normalizePath(cand) != null
+        }
+        val headerStarts = (patchStarts + fileStarts)
+            .filter { isValidHeader(it) }
+            .map { it.range.first }
+            .sorted()
+        fun bodyEnd(from: Int): Int =
+            headerStarts.firstOrNull { it > from } ?: text.length
         for ((index, match) in patchStarts.withIndex()) {
             val rawPath = match.groupValues[1].trim().trim('`', '"', '\'')
             val pathCandidate = PATH_REGEX.find(rawPath)?.value ?: rawPath
             val path = normalizePath(pathCandidate) ?: continue
             val contentStart = match.range.last + 1
-            val contentEnd = if (index + 1 < patchStarts.size) {
-                patchStarts[index + 1].range.first
-            } else {
-                text.length
-            }
-            val body = text.substring(contentStart, contentEnd)
+            val body = text.substring(contentStart, bodyEnd(match.range.first))
             // 한 PATCH 블록 안에 찾기/바꾸기 쌍이 여러 개일 수 있고,
             // 쌍마다 ===END===가 붙을 수도 있습니다. 그래서 본문 전체를
             // 첫 END에서 자르지 않고, 쌍마다 바꾸기 부분만 END에서 자릅니다.
@@ -88,18 +98,12 @@ object FileBlockParser {
             }
         }
         // END 표시가 빠져도 다음 FILE 표시까지를 내용으로 봅니다.
-        val starts = FILE_START_REGEX.findAll(text).toList()
-        for ((index, match) in starts.withIndex()) {
+        for ((index, match) in fileStarts.withIndex()) {
             val rawPath = match.groupValues[1].trim().trim('`', '"', '\'')
             val pathCandidate = PATH_REGEX.find(rawPath)?.value ?: rawPath
             val path = normalizePath(pathCandidate) ?: continue
             val contentStart = match.range.last + 1
-            val contentEnd = if (index + 1 < starts.size) {
-                starts[index + 1].range.first
-            } else {
-                text.length
-            }
-            var content = text.substring(contentStart, contentEnd)
+            var content = text.substring(contentStart, bodyEnd(match.range.first))
             END_REGEX.find(content)?.let { end ->
                 content = content.substring(0, end.range.first)
             }
