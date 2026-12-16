@@ -181,7 +181,7 @@ class GitHubClient(private val token: String) {
                 .put("name", name)
                 .put("private", isPrivate)
                 .put("description", description)
-                .put("auto_init", false)
+                .put("auto_init", true)
             val (code, _) = request("POST", "$API/user/repos", body)
             code == 201
         } catch (e: Exception) {
@@ -280,6 +280,46 @@ class GitHubClient(private val token: String) {
                 null
             }
 
+            // 빈 저장소는 blob 생성이 409로 막히므로, 먼저 README를
+            // Contents API로 만들어 첫 커밋을 둡니다.
+            var effectiveHead = headSha
+            var effectiveBaseTree = baseTreeSha
+            if (effectiveHead == null) {
+                val initBody = JSONObject()
+                    .put("message", "init")
+                    .put(
+                        "content",
+                        Base64.encodeToString(
+                            "# $repo\n".toByteArray(), Base64.NO_WRAP
+                        )
+                    )
+                val (initCode, _) = request(
+                    "PUT",
+                    "$API/repos/$owner/$repo/contents/README.md",
+                    initBody
+                )
+                if (initCode == 201 || initCode == 200) {
+                    val (rCode, rText) = request(
+                        "GET", "$base/ref/heads/$branch"
+                    )
+                    if (rCode == 200) {
+                        effectiveHead = JSONObject(rText)
+                            .optJSONObject("object")?.optString("sha")
+                            ?.ifBlank { null }
+                    }
+                    if (effectiveHead != null) {
+                        val (cCode, cText) = request(
+                            "GET", "$base/commits/$effectiveHead"
+                        )
+                        if (cCode == 200) {
+                            effectiveBaseTree = JSONObject(cText)
+                                .optJSONObject("tree")?.optString("sha")
+                                ?.ifBlank { null }
+                        }
+                    }
+                }
+            }
+
             // 파일별 blob 생성
             val entries = JSONArray()
             for ((path, content) in files) {
@@ -301,7 +341,7 @@ class GitHubClient(private val token: String) {
 
             // 트리 생성
             val treeBody = JSONObject().put("tree", entries)
-            if (baseTreeSha != null) treeBody.put("base_tree", baseTreeSha)
+            if (effectiveBaseTree != null) treeBody.put("base_tree", effectiveBaseTree)
             val (treeCode, treeText) = request("POST", "$base/trees", treeBody)
             if (treeCode != 201) {
                 return PutResult(false, null, "트리 생성 실패 HTTP $treeCode: ${treeText.take(200)}")
@@ -310,7 +350,7 @@ class GitHubClient(private val token: String) {
 
             // 커밋 생성
             val parents = JSONArray()
-            if (headSha != null) parents.put(headSha)
+            if (effectiveHead != null) parents.put(effectiveHead)
             val commitBody = JSONObject()
                 .put("message", message)
                 .put("tree", treeSha)
@@ -322,7 +362,7 @@ class GitHubClient(private val token: String) {
             val newCommitSha = JSONObject(newCommitText).optString("sha")
 
             // 브랜치 이동
-            val (updateCode, updateText) = if (headSha != null) {
+            val (updateCode, updateText) = if (effectiveHead != null) {
                 request(
                     "PATCH", "$base/refs/heads/$branch",
                     JSONObject().put("sha", newCommitSha).put("force", false)
