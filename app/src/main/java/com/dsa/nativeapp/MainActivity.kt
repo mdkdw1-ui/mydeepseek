@@ -2353,7 +2353,7 @@ class MainActivity : AppCompatActivity() {
           const bodyText = (document.body ? document.body.innerText : '') || '';
           // ChatGPT 모바일 웹은 응답 블록이 0개인데 본문에 PATCH가
           // 그대로 있습니다. 마지막 PATCH/FILE 헤더부터를 답변으로 봅니다.
-          if (nodes.length === 0 && bodyText) {
+          if (bodyText && !text.includes('PATCH:') && !text.includes('FILE:')) {
             const patchIdx = Math.max(
               bodyText.lastIndexOf('===PATCH:'),
               bodyText.lastIndexOf('===FILE:')
