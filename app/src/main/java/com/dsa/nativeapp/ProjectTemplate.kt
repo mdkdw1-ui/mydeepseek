@@ -289,7 +289,6 @@ object ProjectTemplate {
 
         on:
           push:
-            branches: [ main, master ]
           workflow_dispatch:
 
         concurrency:

@@ -198,11 +198,17 @@ class GitHubClient(private val token: String) {
         }
     }
 
-    fun fileExists(owner: String, repo: String, path: String, branch: String): Boolean {
+    // true=있음, false=없음(404), null=조회 실패(있을 수 있으므로 덮어쓰면 안 됨)
+    fun fileExists(owner: String, repo: String, path: String, branch: String): Boolean? {
         return try {
-            getFileSha(owner, repo, path, branch) != null
+            val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+            when (request("GET", url).first) {
+                200 -> true
+                404 -> false
+                else -> null
+            }
         } catch (e: Exception) {
-            false
+            null
         }
     }
 
@@ -263,6 +269,9 @@ class GitHubClient(private val token: String) {
 
             // 현재 브랜치 머리 커밋 (빈 저장소면 없음)
             val (refCode, refText) = request("GET", "$base/ref/heads/$branch")
+            if (refCode != 200 && refCode != 404 && refCode != 409) {
+                return PutResult(false, null, "브랜치 조회 실패 HTTP $refCode")
+            }
             val headSha = if (refCode == 200) {
                 JSONObject(refText).optJSONObject("object")?.optString("sha")
                     ?.ifBlank { null }
@@ -287,6 +296,7 @@ class GitHubClient(private val token: String) {
             if (effectiveHead == null) {
                 val initBody = JSONObject()
                     .put("message", "init")
+                    .put("branch", branch)
                     .put(
                         "content",
                         Base64.encodeToString(
@@ -298,6 +308,9 @@ class GitHubClient(private val token: String) {
                     "$API/repos/$owner/$repo/contents/README.md",
                     initBody
                 )
+                if (initCode != 201 && initCode != 200) {
+                    return PutResult(false, null, "빈 저장소 초기화 실패 HTTP $initCode")
+                }
                 if (initCode == 201 || initCode == 200) {
                     val (rCode, rText) = request(
                         "GET", "$base/ref/heads/$branch"
@@ -318,6 +331,10 @@ class GitHubClient(private val token: String) {
                         }
                     }
                 }
+            }
+
+            if (effectiveHead != null && effectiveBaseTree == null) {
+                return PutResult(false, null, "base_tree 조회 실패 · 기존 파일 보호를 위해 중단")
             }
 
             // 파일별 blob 생성

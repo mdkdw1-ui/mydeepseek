@@ -638,7 +638,17 @@ class MainActivity : AppCompatActivity() {
         transcript.append("\n\n## Turn ").append(agentTurn).append("\n\n").append(text)
 
         for (block in FileBlockParser.parseFiles(text)) {
-            pendingFiles[block.path] = block
+            val prev = pendingFiles[block.path]
+            if (prev != null &&
+                prev.content.startsWith(FileBlockParser.PATCH_MARKER) &&
+                block.content.startsWith(FileBlockParser.PATCH_MARKER)
+            ) {
+                pendingFiles[block.path] = FileBlockParser.FileBlock(
+                    block.path, prev.content + "\u0001" + block.content
+                )
+            } else {
+                pendingFiles[block.path] = block
+            }
         }
         pendingCmds.addAll(FileBlockParser.parseCmds(text))
 
@@ -771,7 +781,7 @@ class MainActivity : AppCompatActivity() {
             bg {
                 for (scaffold in ProjectTemplate.scaffoldFiles(repo)) {
                     if (!pendingFiles.containsKey(scaffold.path) &&
-                        !client.fileExists(owner, repo, scaffold.path, branch)
+                        client.fileExists(owner, repo, scaffold.path, branch) == false
                     ) {
                         pendingFiles[scaffold.path] = scaffold
                         AppLog.log("빌드 설정 자동 추가 · ${scaffold.path}")
@@ -1148,7 +1158,7 @@ class MainActivity : AppCompatActivity() {
                     status("빌드 기록 대기 · ${attempt + 1}")
                     continue
                 }
-                if (commitSha != null && !run.headSha.startsWith(commitSha.take(7)) && attempt < 8) {
+                if (commitSha != null && !run.headSha.startsWith(commitSha.take(7))) {
                     status("새 빌드 시작 대기 · ${attempt + 1}")
                     continue
                 }
