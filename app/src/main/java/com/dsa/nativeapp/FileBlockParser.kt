@@ -19,9 +19,14 @@ object FileBlockParser {
     data class CmdBlock(val command: String)
 
     // 공백 변형(=== FILE : 경로 ===, === END ===)까지 허용합니다.
-    private val FILE_START_REGEX = Regex("""===\s*FILE\s*:\s*(.+?)\s*===""")
-    private val END_REGEX = Regex("""={1,3}\s*END\s*={1,3}""")
-    private val DONE_LINE_REGEX = Regex("""(?m)^\s*DONE\s*$""")
+    // 헤더와 END는 줄 맨 앞(들여쓰기 허용)에 단독으로 있을 때만
+    // 마커로 봅니다. 예전에는 본문 어디에 있든 마커로 봐서,
+    // 코드 속 "== END ==" 비교나 문자열 속 ===FILE: ...===,
+    // 프롬프트 템플릿 줄 때문에 파일이 중간에서 잘렸습니다.
+    private val FILE_START_REGEX =
+        Regex("""(?m)^[ \t]*===\s*FILE\s*:\s*(.+?)\s*===""")
+    private val END_REGEX =
+        Regex("""(?m)^[ \t]*={1,3}[ \t]*END[ \t]*={1,3}[ \t]*$""")
 
     private val CMD_REGEX = Regex(
         """===\s*CMD\s*===\s*\n(.*?)\n\s*===\s*END\s*===""",
@@ -44,7 +49,8 @@ object FileBlockParser {
     // ---바꾸기---
     // 새 코드
     // ===END===
-    private val PATCH_START_REGEX = Regex("""={1,3}\s*PATCH\s*:\s*(.+?)\s*={1,3}""")
+    private val PATCH_START_REGEX =
+        Regex("""(?m)^[ \t]*={1,3}\s*PATCH\s*:\s*(.+?)\s*={1,3}""")
     const val PATCH_MARKER = "\u0000PATCH\u0000"
 
     fun parseFiles(text: String): List<FileBlock> {
@@ -83,7 +89,10 @@ object FileBlockParser {
                 )
                 var replaceRaw =
                     segment.substring(replaceMark + "---바꾸기---".length)
-                END_REGEX.find(replaceRaw)?.let { end ->
+                // 바꾸기 본문에 프롬프트 템플릿의 ===END=== 줄이
+                // 들어갈 수 있어, 첫 END가 아니라 마지막 END에서
+                // 자릅니다. 진짜 종료 마커는 본문 뒤 마지막에 옵니다.
+                END_REGEX.findAll(replaceRaw).lastOrNull()?.let { end ->
                     replaceRaw = replaceRaw.substring(0, end.range.first)
                 }
                 // END 없이 DONE으로 끝난 경우만 마지막 줄을 걷어냅니다.
@@ -104,10 +113,22 @@ object FileBlockParser {
             val path = normalizePath(pathCandidate) ?: continue
             val contentStart = match.range.last + 1
             var content = text.substring(contentStart, bodyEnd(match.range.first))
-            END_REGEX.find(content)?.let { end ->
-                content = content.substring(0, end.range.first)
+            val endMark = END_REGEX.findAll(content).lastOrNull()
+            if (endMark != null) {
+                content = content.substring(0, endMark.range.first)
+            } else {
+                // END 없이 DONE으로 끝난 경우만 마지막 DONE 줄을
+                // 걷어냅니다. 본문 중간에 단독으로 있는 DONE
+                // (enum 항목 등)은 파일 내용이므로 지우지 않습니다.
+                val lines = content.trimEnd('\n', '\r').lines().toMutableList()
+                while (lines.isNotEmpty() && lines.last().isBlank()) {
+                    lines.removeAt(lines.lastIndex)
+                }
+                if (lines.isNotEmpty() && lines.last().trim() == "DONE") {
+                    lines.removeAt(lines.lastIndex)
+                }
+                content = lines.joinToString("\n")
             }
-            content = DONE_LINE_REGEX.replace(content, "")
             content = stripCodeFence(content.trim('\n', '\r'))
             if (content.isBlank()) continue
             if (!content.endsWith("\n")) content += "\n"
