@@ -37,7 +37,9 @@ class AgentService : Service() {
         }
         acquireWakeLock()
         AppLog.log("백그라운드 서비스 시작 · $text")
-        return START_STICKY
+        // 프로세스가 죽은 뒤 빈 인텐트로 되살아나 에이전트 없이
+        // 포그라운드 서비스와 웨이크락만 남기지 않습니다.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

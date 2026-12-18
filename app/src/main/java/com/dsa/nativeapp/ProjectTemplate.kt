@@ -25,9 +25,23 @@ object ProjectTemplate {
         val pkgPath = pkg.replace('.', '/')
 
         fun block(path: String, content: String): FileBlockParser.FileBlock {
+            // 앱 이름에 &, 따옴표 등이 있으면 XML/Kotlin 문자열이
+            // 깨져 템플릿 빌드가 실패합니다. 파일 종류에 맞게 이스케이프합니다.
+            val escapedName = when {
+                path.endsWith(".xml") -> appName
+                    .replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                    .replace("\"", "&quot;")
+                path.endsWith(".kt") -> appName
+                    .replace("\\", "\\\\")
+                    .replace("\"", "\\\"")
+                    .replace("$", "\\" + '$')
+                else -> appName
+            }
             val filled = content
                 .replace("__PACKAGE__", pkg)
-                .replace("__APP_NAME__", appName)
+                .replace("__APP_NAME__", escapedName)
                 .replace("__REPO_NAME__", repoName)
             return FileBlockParser.FileBlock(path, filled)
         }

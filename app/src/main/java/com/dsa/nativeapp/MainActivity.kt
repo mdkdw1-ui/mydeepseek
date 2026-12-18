@@ -54,6 +54,19 @@ class MainActivity : AppCompatActivity() {
     private var agentTurn = 0
     private var lastCaptured = ""
     private var baselineText = ""
+    // 전송 전 응답 블록 수와 생성중을 본 적 있는지. 새 응답이 이전과
+    // 글자까지 같은 DONE 하나뿐이면 baseline과 같아 영원히 새 응답으로
+    // 인정되지 않았습니다. 블록 수가 늘었거나 생성중을 거쳐 끝났으면
+    // 같은 글자라도 새 응답입니다.
+    private var baselineCount = 0
+    private var sawGenerating = false
+    // 늦게 도착한 콜백(전송 확인·폴링·제공자 전환 타이머·소스 가져오기)이
+    // 다음 턴/다음 작업에 끼어들지 않게 하는 세대 번호입니다.
+    private var agentSeq = 0
+    private var pollSeq = 0
+    private var submitSeq = 0
+    private var switchSeq = 0
+    private var pendingBuildCommit: String? = null
     private var currentProvider = "deepseek"
     private var agentStartProvider = "deepseek"
     private var lastAgentPrompt = ""
@@ -140,7 +153,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         settings = SettingsStore(this)
-        WebView.setWebContentsDebuggingEnabled(true)
+        // 로그인 세션이 든 WebView를 USB 디버깅으로 열어 두지 않습니다.
+        WebView.setWebContentsDebuggingEnabled(false)
 
         setupWebView()
         setupControls()
@@ -210,11 +224,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.newChatButton.setOnClickListener {
+            if (agentRunning) {
+                toast("에이전트 실행 중에는 새 대화를 열 수 없습니다.")
+                return@setOnClickListener
+            }
             binding.webView.loadUrl(providerUrl())
             status("새 대화 열기 · ${providerLabel()}")
         }
 
         binding.deepThinkButton.setOnClickListener {
+            if (agentRunning) {
+                toast("에이전트 실행 중에는 제공자를 바꿀 수 없습니다.")
+                return@setOnClickListener
+            }
             val index = PROVIDERS.indexOf(currentProvider)
             val next = PROVIDERS[(index + 1) % PROVIDERS.size]
             switchProvider(next) {
@@ -292,6 +314,8 @@ class MainActivity : AppCompatActivity() {
 
         if (taskOverride == null) buildFixAttempts = 0
         requestNotificationPermission()
+        agentSeq++
+        val seq = agentSeq
         agentRunning = true
         updateBackgroundWork()
         agentTurn = 0
@@ -319,13 +343,20 @@ class MainActivity : AppCompatActivity() {
         if (currentProvider == "deepseek") forceDeepThink(showToast = false)
         status("현재 소스 가져오는 중")
         Thread {
-            sourceContext = if (settings.token.isNotBlank()) {
+            val fetched = if (settings.token.isNotBlank()) {
                 GitHubClient(settings.token).fetchSourceContext(
                     settings.owner, settings.repo, settings.branch
                 )
             } else ""
-            AppLog.log("현재 소스 ${sourceContext.length}자 확보")
-            uiHandler.post { if (agentRunning) sendAgentTurn() }
+            uiHandler.post {
+                // 중지 후 새 작업을 시작한 경우 옛 소스로 새 작업을
+                // 보내지 않습니다.
+                if (agentRunning && seq == agentSeq) {
+                    sourceContext = fetched
+                    AppLog.log("현재 소스 ${sourceContext.length}자 확보")
+                    sendAgentTurn()
+                }
+            }
         }.start()
     }
 
@@ -433,20 +464,25 @@ class MainActivity : AppCompatActivity() {
             }
             // 전송 전 마지막 응답을 기록해 옛 응답을 새 응답으로 오인하지 않게 합니다.
             runJs(RESPONSE_SCRIPT) { decoded ->
-                baselineText = try {
-                    JSONObject(decoded).optString("text").trim()
+                try {
+                    val obj = JSONObject(decoded)
+                    baselineText = obj.optString("text").trim()
+                    baselineCount = obj.optInt("count")
                 } catch (e: Exception) {
-                    ""
+                    baselineText = ""
+                    baselineCount = 0
                 }
+                sawGenerating = false
                 AppLog.log("전송 전 기존 응답 ${baselineText.length}자 기록")
                 submitPrompt(prompt, isAgent = true)
-                uiHandler.postDelayed({ pollResponse(0) }, 1800)
+                val chain = ++pollSeq
+                uiHandler.postDelayed({ pollResponse(0, chain) }, 1800)
             }
         }
     }
 
-    private fun pollResponse(attempt: Int) {
-        if (!agentRunning) return
+    private fun pollResponse(attempt: Int, chain: Int = pollSeq) {
+        if (!agentRunning || chain != pollSeq) return
         if (attempt == 0) {
             accountRetryCount = 0
             lastAccountRetryAttempt = -100
@@ -461,7 +497,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         runJs(RESPONSE_SCRIPT) { decoded ->
-            if (!agentRunning) return@runJs
+            if (!agentRunning || chain != pollSeq) return@runJs
             try {
                 val result = JSONObject(decoded)
                 val text = result.optString("text").trim()
@@ -470,8 +506,12 @@ class MainActivity : AppCompatActivity() {
                     text.contains("[현재 소스 파일들]") ||
                     text.contains("versionCode를 현재보다") ||
                     text.contains("===FILE: 저장소")
-                val isNew = text.isNotBlank() && text != baselineText &&
-                    !looksLikePrompt
+                if (generating) sawGenerating = true
+                val sameAsBaseline = text == baselineText
+                val isNew = text.isNotBlank() && !looksLikePrompt &&
+                    (!sameAsBaseline ||
+                        result.optInt("count") > baselineCount ||
+                        (sawGenerating && !generating && isDoneText(text)))
 
                 // 계정 변경 오류는 다시 시도를 최대 3번, 15초 간격으로만
                 // 누릅니다. 예전 코드는 응답을 읽을 때마다(매초) 눌러 같은
@@ -515,8 +555,11 @@ class MainActivity : AppCompatActivity() {
                     if (currentProvider == "deepseek") 240 else 120
                 val noResponse = attempt >= noResponseLimit &&
                     !generating && !isNew
-                if ((limitHit && attempt >= 10 || accountRetryExhausted ||
-                        noResponse) && !isNew
+                // 한도 문구는 작업 지시·옛 응답에도 들어 있을 수 있어,
+                // 생성중일 때는 한도로 보지 않습니다. 진짜 한도면
+                // 생성중 표시가 꺼진 채 응답이 없습니다.
+                if (((limitHit && attempt >= 10 && !generating) ||
+                        accountRetryExhausted || noResponse) && !isNew
                 ) {
                     if (limitHit && currentProvider == "deepseek") {
                         settings.deepseekLimitedDate = today()
@@ -535,12 +578,15 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         noResponseTriedProviders.add(currentProvider)
                     }
-                    val order = listOf("deepseek", "gemini", "chatgpt")
-                    val start = order.indexOf(currentProvider).coerceAtLeast(0)
-                    val nextProvider = (1..order.size)
-                        .map { order[(start + it) % order.size] }
+                    // Perplexity에서 시작했어도 다음은 ChatGPT 차례입니다.
+                    // 자동 전환 후보에서만 Perplexity를 뺍니다.
+                    val start = PROVIDERS.indexOf(currentProvider)
+                        .coerceAtLeast(0)
+                    val nextProvider = (1..PROVIDERS.size)
+                        .map { PROVIDERS[(start + it) % PROVIDERS.size] }
                         .firstOrNull { candidate ->
-                            !isLimitCooling(candidate) &&
+                            candidate != "perplexity" &&
+                                !isLimitCooling(candidate) &&
                                 candidate !in noResponseTriedProviders &&
                                 !(candidate == "deepseek" &&
                                     settings.deepseekLimitedDate == today())
@@ -572,10 +618,13 @@ class MainActivity : AppCompatActivity() {
                             nextProvider == "chatgpt"
                     ) {
                         baselineText = ""
+                        baselineCount = 0
+                        sawGenerating = false
                         lastCaptured = ""
                         stableCount = 0
                         submitPrompt(lastAgentPrompt, isAgent = true)
-                        uiHandler.postDelayed({ pollResponse(0) }, 1800)
+                        val chain = ++pollSeq
+                        uiHandler.postDelayed({ pollResponse(0, chain) }, 1800)
                     }
                     return@runJs
                 }
@@ -622,12 +671,12 @@ class MainActivity : AppCompatActivity() {
                         binding.webView.reload()
                     }
                     status("에이전트 응답 대기 · ${attempt + 1}s")
-                    uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
+                    uiHandler.postDelayed({ pollResponse(attempt + 1, chain) }, 1000)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "poll parse failed", e)
                 status("응답 읽기 실패 · 재시도")
-                uiHandler.postDelayed({ pollResponse(attempt + 1) }, 1000)
+                uiHandler.postDelayed({ pollResponse(attempt + 1, chain) }, 1000)
             }
         }
     }
@@ -639,16 +688,34 @@ class MainActivity : AppCompatActivity() {
 
         for (block in FileBlockParser.parseFiles(text)) {
             val prev = pendingFiles[block.path]
-            if (prev != null &&
+            pendingFiles[block.path] = when {
+                prev == null -> block
                 prev.content.startsWith(FileBlockParser.PATCH_MARKER) &&
-                block.content.startsWith(FileBlockParser.PATCH_MARKER)
-            ) {
-                pendingFiles[block.path] = FileBlockParser.FileBlock(
-                    block.path, prev.content + "\u0001" + block.content
-                )
-            } else {
-                pendingFiles[block.path] = block
+                    block.content.startsWith(FileBlockParser.PATCH_MARKER) ->
+                    FileBlockParser.FileBlock(
+                        block.path,
+                        FileBlockParser.mergePatchContent(
+                            prev.content, block.content
+                        )
+                    )
+                !prev.content.startsWith(FileBlockParser.PATCH_MARKER) &&
+                    block.content.startsWith(FileBlockParser.PATCH_MARKER) ->
+                    // 전체 파일을 받은 뒤 온 PATCH는 그 파일에 적용합니다.
+                    // 예전에는 PATCH가 전체 내용을 덮어써 사라졌습니다.
+                    FileBlockParser.FileBlock(
+                        block.path,
+                        FileBlockParser.applyPatchExact(
+                            prev.content, block.content
+                        )
+                    )
+                else -> block
             }
+        }
+        // 앱이 중간에 죽어도 받은 응답을 복원할 수 있게 턴마다 저장합니다.
+        try {
+            saveTranscript()
+        } catch (e: Exception) {
+            Log.e(TAG, "save transcript failed", e)
         }
         pendingCmds.addAll(FileBlockParser.parseCmds(text))
 
@@ -703,6 +770,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun finishAgent(message: String, file: File?) {
         agentRunning = false
+        agentSeq++
+        pollSeq++
+        submitSeq++
+        switchSeq++
+        pendingProviderSend = null
         updateBackgroundWork()
         AgentService.notifyDone(this, "에이전트 완료", message)
         binding.agentButton.isEnabled = true
@@ -713,6 +785,12 @@ class MainActivity : AppCompatActivity() {
     private fun stopAgent(reason: String) {
         if (!agentRunning) return
         agentRunning = false
+        agentSeq++
+        pollSeq++
+        submitSeq++
+        switchSeq++
+        // 중지 뒤 페이지 로드가 끝나도 프롬프트가 전송되지 않게 합니다.
+        pendingProviderSend = null
         updateBackgroundWork()
         binding.agentButton.isEnabled = true
         binding.stopButton.visibility = View.GONE
@@ -729,6 +807,10 @@ class MainActivity : AppCompatActivity() {
     // ---------- 파일/명령 적용 ----------
 
     private fun manualPush() {
+        if (agentRunning) {
+            toast("에이전트 실행 중에는 수동 push를 할 수 없습니다.")
+            return
+        }
         pendingFiles.clear()
         pendingCmds.clear()
 
@@ -885,7 +967,10 @@ class MainActivity : AppCompatActivity() {
      * DSA 자기 프롬프트 템플릿 줄은 자기 자신을 수정할 때 정당하게 들어갈 수
      * 있어 정확히 그 줄만 허용합니다.
      */
-    private fun containsBlockMarker(content: String): Boolean {
+    private fun containsBlockMarker(
+        content: String,
+        currentContent: String? = null
+    ): Boolean {
         val allowed = setOf(
             "===FILE: 저장소 기준 상대 경로===",
             "===PATCH: 저장소 기준 상대 경로===",
@@ -894,10 +979,17 @@ class MainActivity : AppCompatActivity() {
         // 찾기/바꾸기 구분선은 DSA 프롬프트 템플릿 안에 있을 때만 정당합니다.
         val isPromptTemplate =
             content.contains("===PATCH: 저장소 기준 상대 경로===")
-        val marker = Regex("^={1,3}(FILE|PATCH|END)[:=]|^---END={1,3}")
+        // 현재 파일에 이미 있는 줄은 그 파일을 고치는 정당한 내용입니다.
+        // 예전에는 formatRules 일부만 담은 PATCH(템플릿 헤더 없이
+        // ---찾기---만 포함)를 혼입으로 오인해 거부했습니다.
+        val existingLines = currentContent?.lines()
+            ?.map { it.trim() }?.toSet().orEmpty()
+        // 파서가 받는 공백 변형(=== FILE: 경로 ===)까지 검사합니다.
+        // 예전 정규식은 공백 변형을 놓쳐 혼입이 그대로 push됐습니다.
+        val marker = Regex("^={1,3}\\s*(FILE|PATCH|END)\\s*[:=]|^---END={1,3}")
         return content.lines().any { line ->
             val trimmed = line.trim()
-            trimmed !in allowed &&
+            trimmed !in allowed && trimmed !in existingLines &&
                 (marker.containsMatchIn(trimmed) ||
                     ((trimmed == "---찾기---" || trimmed == "---바꾸기---") &&
                         !isPromptTemplate))
@@ -923,7 +1015,10 @@ class MainActivity : AppCompatActivity() {
                 if (!file.content.startsWith(FileBlockParser.PATCH_MARKER)) {
                     // v2.47 가드는 .kt PATCH 교체부만 봐서, 같은 마커 오염이
                     // FILE 블록이나 .kts/.xml PATCH로 오면 그대로 push됐습니다.
-                    if (containsBlockMarker(file.content)) {
+                    val existing = client.fetchFileContent(
+                        owner, repo, file.path, branch
+                    )
+                    if (containsBlockMarker(file.content, existing)) {
                         AppLog.log("FILE 거부 · 블록 마커 섞임 · ${file.path}")
                         patchFailed++
                         continue
@@ -932,6 +1027,7 @@ class MainActivity : AppCompatActivity() {
                     continue
                 }
                 var current = client.fetchFileContent(owner, repo, file.path, branch)
+                val originalCurrent = current
                 if (current == null) {
                     AppLog.log("PATCH 실패 · 현재 파일 없음 · ${file.path}")
                     patchFailed++
@@ -944,10 +1040,16 @@ class MainActivity : AppCompatActivity() {
                     if (sep < 0) continue
                     val find = body.substring(0, sep)
                     val replace = body.substring(sep + 1)
-                    if (containsBlockMarker(replace) ||
-                        (file.path.endsWith(".kt") &&
-                            (replace.contains("signingConfigs") ||
-                                replace.contains("implementation(\"")))
+                    // 현재 파일에 이미 있는 서명·의존성 문구는 그 파일의
+                    // 정당한 내용입니다(ProjectTemplate 템플릿 등).
+                    // 예전에는 그런 파일을 PATCH할 때마다 거부했습니다.
+                    val otherFileContent = file.path.endsWith(".kt") &&
+                        ((replace.contains("signingConfigs") &&
+                            originalCurrent?.contains("signingConfigs") != true) ||
+                            (replace.contains("implementation(\"") &&
+                                originalCurrent?.contains("implementation(\"") != true))
+                    if (containsBlockMarker(replace, originalCurrent) ||
+                        otherFileContent
                     ) {
                         AppLog.log("PATCH 거부 · 다른 파일 내용 섞임 · ${file.path}")
                         patchFailed++
@@ -1050,7 +1152,15 @@ class MainActivity : AppCompatActivity() {
                     if (idx >= 0) {
                         val providedCode =
                             extractVersionCode(resolved[idx].content)
-                        if (providedCode == null || providedCode <= remoteCode) {
+                        val providedName = Regex(
+                            """versionName\s*=\s*"([^"]+)""""
+                        ).find(resolved[idx].content)?.groupValues?.get(1)
+                        val remoteName = Regex(
+                            """versionName\s*=\s*"([^"]+)""""
+                        ).find(remoteGradle)?.groupValues?.get(1)
+                        if (providedCode == null || providedCode <= remoteCode ||
+                            (remoteName != null && providedName == remoteName)
+                        ) {
                             bumpVersion(resolved[idx].content, remoteGradle)
                                 ?.let { bumped ->
                                     resolved[idx] = FileBlockParser.FileBlock(
@@ -1073,6 +1183,8 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
+                } else {
+                    AppLog.log("버전 파일 조회 실패 · 버전 올림 없이 push합니다")
                 }
             }
             val files = resolved
@@ -1139,7 +1251,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun pollBuild(commitSha: String?) {
         if (pollingBuild) {
-            toast("이미 빌드를 확인 중입니다.")
+            // 이전 빌드를 보는 중에 새 push가 오면 버리지 않고 이어서
+            // 확인합니다. 예전에는 새 빌드 확인이 통째로 사라졌습니다.
+            if (commitSha != null) pendingBuildCommit = commitSha
+            toast("이미 빌드를 확인 중입니다. 끝나면 이어서 확인합니다.")
             return
         }
         pollingBuild = true
@@ -1153,13 +1268,20 @@ class MainActivity : AppCompatActivity() {
                 Thread.sleep(if (attempt == 0) 10000 else 15000)
                 if (!pollingBuild) break
 
-                val run = client.latestRun(settings.owner, settings.repo, settings.branch)
+                // 최신 실행만 보면 그 사이 새 push가 있을 때 옛 커밋
+                // 빌드가 끝나도 영원히 못 찾습니다. 커밋으로 찾습니다.
+                val run = if (commitSha != null) {
+                    client.runForCommit(
+                        settings.owner, settings.repo, settings.branch,
+                        commitSha
+                    )
+                } else {
+                    client.latestRun(
+                        settings.owner, settings.repo, settings.branch
+                    )
+                }
                 if (run == null) {
                     status("빌드 기록 대기 · ${attempt + 1}")
-                    continue
-                }
-                if (commitSha != null && !run.headSha.startsWith(commitSha.take(7))) {
-                    status("새 빌드 시작 대기 · ${attempt + 1}")
                     continue
                 }
 
@@ -1187,6 +1309,11 @@ class MainActivity : AppCompatActivity() {
                 pollingBuild = false
                 updateBackgroundWork()
                 status("빌드 확인 시간 초과 · 빌드·APK 버튼으로 다시 확인하세요")
+            }
+            val nextCommit = pendingBuildCommit
+            pendingBuildCommit = null
+            if (nextCommit != null && nextCommit != commitSha) {
+                ui { pollBuild(nextCommit) }
             }
         }
     }
@@ -1483,7 +1610,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pollTermuxResult(attempt: Int, onDone: (Int, String) -> Unit) {
-        if (attempt >= 120) {
+        // 명령이 시작됐으면(last.log 생성) 긴 clone 등도 기다립니다.
+        // 시작조차 안 됐으면 설정 문제일 가능성이 커 120초에서 끊습니다.
+        val limit = if (TermuxBridge.outputStarted(this)) 600 else 120
+        if (attempt >= limit) {
             status("Termux 응답 시간 초과")
             AppLog.log("Termux 응답 시간 초과 · 설정 확인 필요")
             showTermuxSetupDialog()
@@ -1622,12 +1752,13 @@ class MainActivity : AppCompatActivity() {
             }
 
             ui {
-                settings.repo = repoName
                 val files = ProjectTemplate.files(appName, repoName)
                 AlertDialog.Builder(this)
                     .setTitle("템플릿 push 확인")
                     .setMessage("$owner/$repoName 에 기본 파일 ${files.size}개를 push하고 빌드할까요?")
                     .setPositiveButton("push하고 빌드") { _, _ ->
+                        // 취소하면 기존 저장소 설정을 건드리지 않습니다.
+                        settings.repo = repoName
                         pushFiles(files, thenBuild = true) {
                             linkTermuxRepo(owner, repoName)
                         }
@@ -1688,7 +1819,12 @@ class MainActivity : AppCompatActivity() {
             .format(java.util.Date())
 
     private fun updateProviderButton() {
-        binding.deepThinkButton.text = "${providerLabel()} 사용 중"
+        binding.deepThinkButton.text =
+            if (currentProvider == "deepseek" && deepThinkOn) {
+                "DeepSeek · DeepThink ON"
+            } else {
+                "${providerLabel()} 사용 중"
+            }
     }
 
     private fun switchProvider(
@@ -1704,13 +1840,18 @@ class MainActivity : AppCompatActivity() {
         updateProviderButton()
         AppLog.log("제공자 전환 · ${providerLabel()}")
         pendingProviderSend = after
+        val seq = ++switchSeq
         binding.webView.loadUrl(providerUrl())
-        // 페이지 로드 콜백이 안 와도 진행되게 안전장치
+        // 페이지 로드 콜백이 안 와도 진행되게 안전장치. 단, 그 사이
+        // 또 전환했으면 옛 타이머가 새 전환의 전송을 앞당기지 않게
+        // 세대 번호가 같을 때만 실행합니다.
         uiHandler.postDelayed({
-            val pending = pendingProviderSend
-            if (pending != null) {
-                pendingProviderSend = null
-                pending()
+            if (seq == switchSeq) {
+                val pending = pendingProviderSend
+                if (pending != null) {
+                    pendingProviderSend = null
+                    pending()
+                }
             }
         }, 12000)
     }
@@ -1721,6 +1862,14 @@ class MainActivity : AppCompatActivity() {
      * DeepSeek 한도가 걸린 날은 DeepSeek만 제외합니다.
      */
     private fun chooseProviderForTurn(turn: Int): String {
+        // Perplexity를 직접 골라 시작했으면 첫 턴은 Perplexity로
+        // 보냅니다. 예전에는 자동 순환에서 빼는 바람에 수동 선택까지
+        // 무시돼 ChatGPT부터 갔습니다. 둘째 턴부터는 자동 순환입니다.
+        if (turn == 0 && agentStartProvider == "perplexity" &&
+            !isLimitCooling("perplexity")
+        ) {
+            return "perplexity"
+        }
         // 수동 선택이어도 방금 한도가 확인된 곳으로는 다시 보내지 않습니다.
         if (settings.providerMode in PROVIDERS &&
             !isLimitCooling(settings.providerMode)
@@ -1750,7 +1899,11 @@ class MainActivity : AppCompatActivity() {
             rotation = rotation.filter { !isLimitCooling(it) }
         }
         if (rotation.isEmpty()) rotation = listOf("gemini")
-        return rotation[turn % rotation.size]
+        // Perplexity 첫 턴 뒤에는 ChatGPT부터 순서대로 돕니다.
+        val effectiveTurn =
+            if (agentStartProvider == "perplexity" && turn > 0) turn - 1
+            else turn
+        return rotation[effectiveTurn % rotation.size]
     }
 
     /** Gemini 첫 실행 안내·동의 팝업을 자동으로 넘깁니다. */
@@ -1780,6 +1933,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendPrompt() {
+        if (agentRunning) {
+            toast("에이전트 실행 중에는 따로 전송할 수 없습니다.")
+            return
+        }
         val prompt = binding.promptInput.text?.toString()?.trim().orEmpty()
         if (prompt.isEmpty()) {
             toast("작업 지시를 입력하세요.")
@@ -1791,6 +1948,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun submitPrompt(prompt: String, isAgent: Boolean = false, attempt: Int = 0) {
+        val seq = if (attempt == 0) ++submitSeq else submitSeq
         val quoted = JSONObject.quote(prompt)
         val script = """
             (function() {
@@ -1988,7 +2146,7 @@ class MainActivity : AppCompatActivity() {
                 if (result.optBoolean("ok")) {
                     if (!isAgent) binding.promptInput.text?.clear()
                     status("${providerLabel()}에 전송 중")
-                    uiHandler.postDelayed({ verifySubmitted(prompt, isAgent, attempt) }, 3500)
+                    uiHandler.postDelayed({ verifySubmitted(prompt, isAgent, attempt, seq) }, 3500)
                 } else {
                     status("입력창을 찾지 못했습니다. 로그인 상태를 확인하세요.")
                     toast("${providerLabel()} 입력창을 찾지 못했습니다.")
@@ -2035,7 +2193,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun verifySubmitted(prompt: String, isAgent: Boolean, attempt: Int) {
+    private fun verifySubmitted(
+        prompt: String,
+        isAgent: Boolean,
+        attempt: Int,
+        seq: Int = submitSeq
+    ) {
+        // 이미 다음 턴/다음 작업으로 넘어갔으면 옛 프롬프트를 다시
+        // 보내거나 에이전트를 멈추지 않습니다. DONE 응답은 전송 확인
+        // 재시도 체인보다 빨리 수집될 수 있습니다.
+        if (seq != submitSeq) return
         val script = """
             (function() {
               const input = document.querySelector('#prompt-textarea')
@@ -2068,6 +2235,7 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
 
         runJs(script) { decoded ->
+            if (seq != submitSeq) return@runJs
             try {
                 val result = JSONObject(decoded)
                 val inputEmpty = result.optBoolean("inputEmpty")
@@ -2079,7 +2247,11 @@ class MainActivity : AppCompatActivity() {
                         AppLog.log("전송이 안 된 것으로 보여 다시 시도합니다 · ${attempt + 1}/4")
                         status("전송 재시도 중 · ${attempt + 1}/4")
                         uiHandler.postDelayed(
-                            { submitPrompt(prompt, isAgent, attempt + 1) },
+                            {
+                                if (seq == submitSeq) {
+                                    submitPrompt(prompt, isAgent, attempt + 1)
+                                }
+                            },
                             5000
                         )
                     } else {
@@ -2140,7 +2312,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateDeepThinkButton() {
-        binding.deepThinkButton.text = if (deepThinkOn) "DeepThink ON" else "DeepThink 강제"
+        // 제공자 표시를 덮어쓰지 않습니다. 예전에는 DeepThink를 켜면
+        // 버튼이 "DeepThink ON"으로 바뀌어 현재 제공자를 알 수 없었습니다.
+        updateProviderButton()
     }
 
     private fun runJs(script: String, onResult: (String) -> Unit = {}) {
@@ -2341,21 +2515,32 @@ class MainActivity : AppCompatActivity() {
             'article[data-testid^="conversation-turn"]'
           ));
           // 코드블록 등 중첩된 markdown 조각을 제외하고 최상위 답변 블록만 남깁니다.
-          const nodes = all.filter(function(el) {
+          const topNodes = all.filter(function(el) {
             return !all.some(function(other) {
               return other !== el && other.contains(el);
             });
           });
+          // 사용자 프롬프트 블록(ChatGPT article 등)은 답변이 아닙니다.
+          // 예전에는 프롬프트 블록이 마지막으로 잡혀 본문 폴백이 소스
+          // 꼬리를 붙였고, 프롬프트로 보여 DONE/PATCH 응답까지
+          // 수집이 막혔습니다.
+          function isPromptLike(t) {
+            return t.includes('출력 규칙') &&
+              (t.includes('[현재 소스 파일들]') ||
+               t.includes('--- 현재 파일:') ||
+               t.includes('===FILE: 저장소'));
+          }
+          const nodes = topNodes.filter(function(el) {
+            return !isPromptLike(el.innerText || '');
+          });
           let text = nodes.length
             ? (nodes[nodes.length - 1].innerText || '')
             : '';
-          // 답변 블록이 마지막이 아닐 수 있어, PATCH/FILE/DONE이 있고
-          // 프롬프트 규칙이 없는 블록을 우선합니다.
+          // 답변 블록이 마지막이 아닐 수 있어, PATCH/FILE이 있는
+          // 블록을 우선합니다.
           for (let i = nodes.length - 1; i >= 0; i--) {
             const t = nodes[i].innerText || '';
-            if ((t.includes('PATCH:') || t.includes('FILE:')) &&
-                !t.includes('출력 규칙') &&
-                !t.includes('[현재 소스 파일들]')) {
+            if (t.includes('PATCH:') || t.includes('FILE:')) {
               text = t;
               break;
             }
@@ -2363,6 +2548,8 @@ class MainActivity : AppCompatActivity() {
           const bodyText = (document.body ? document.body.innerText : '') || '';
           // ChatGPT 모바일 웹은 응답 블록이 0개인데 본문에 PATCH가
           // 그대로 있습니다. 마지막 PATCH/FILE 헤더부터를 답변으로 봅니다.
+          // 단, 그 헤더가 프롬프트 안 템플릿이면 뒤에 소스가 붙으므로
+          // 프롬프트 표시가 없는 조각만 받습니다.
           if (bodyText && !text.includes('PATCH:') && !text.includes('FILE:')) {
             const patchIdx = Math.max(
               bodyText.lastIndexOf('===PATCH:'),
@@ -2376,12 +2563,19 @@ class MainActivity : AppCompatActivity() {
                 const cut = sliced.indexOf(footer);
                 if (cut >= 0) sliced = sliced.slice(0, cut);
               }
-              text = sliced.trim();
+              sliced = sliced.trim();
+              if (!isPromptLike(sliced) &&
+                  !sliced.includes('--- 현재 파일:')) {
+                text = sliced;
+              }
             }
           }
-          const promptEcho = text.includes('versionCode를 현재보다') ||
-            text.includes('===FILE: 저장소');
-          if ((text.trim().length < 30 || promptEcho) && bodyText) {
+          const promptEcho = isPromptLike(text);
+          // DONE 하나뿐인 응답은 짧아도 완성된 답변입니다. 예전에는
+          // 30자 미만이라 본문 폴백이 소스 꼬리와 화면 버튼 글자를
+          // 붙여 수집이 막혔습니다.
+          const isDoneOnly = text.trim().toUpperCase() === 'DONE';
+          if ((text.trim().length < 30 || promptEcho) && !isDoneOnly && bodyText) {
             // ChatGPT 모바일 웹처럼 응답 블록 셀렉터가 안 맞는 경우,
             // 프롬프트 규칙 끝부분 뒤부터를 답변으로 봅니다.
             const marker = '바꾸지 마.';
@@ -2397,16 +2591,41 @@ class MainActivity : AppCompatActivity() {
             } else {
             idx = bodyText.lastIndexOf(marker);
             if (idx >= 0) {
-              text = bodyText.slice(idx + marker.length);
-              const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기',
-                'Gemini는 AI이며', '대화 공유', 'Docs로 내보내기', 'Gmail 초안 작성',
-                'Plus로 업그레이드', '이 대화가 길어질수록', '광고 옵션'];
-              for (const footer of footers) {
-                const cut = text.indexOf(footer);
-                if (cut >= 0) text = text.slice(0, cut);
+              const sliced = bodyText.slice(idx + marker.length);
+              // 규칙 뒤에 소스 파일이 이어지면 프롬프트 중간을 자른
+              // 것이므로 답변으로 쓰지 않습니다.
+              if (!sliced.includes('--- 현재 파일:') &&
+                  !sliced.includes('[현재 소스 파일들]')) {
+                text = sliced;
+                const footers = ['ChatGPT는 실수할 수 있습니다', '최신 응답', '앱에서 계속 코딩하기',
+                  'Gemini는 AI이며', '대화 공유', 'Docs로 내보내기', 'Gmail 초안 작성',
+                  'Plus로 업그레이드', '이 대화가 길어질수록', '광고 옵션'];
+                for (const footer of footers) {
+                  const cut = text.indexOf(footer);
+                  if (cut >= 0) text = text.slice(0, cut);
+                }
+                text = text.trim().replace(/^Gemini의 응답\s*/, '');
+              } else if (promptEcho) {
+                text = '';
               }
-              text = text.trim().replace(/^Gemini의 응답\s*/, '');
             }
+            }
+          }
+          // 짧은 응답 뒤에 화면 버튼 글자(복사 등)가 붙으면 DONE이
+          // 마지막 줄이 아니게 됩니다. 짧은 텍스트에서 DONE 줄 뒤
+          // 짧은 줄만 남았으면 DONE에서 자릅니다.
+          if (text.length < 200) {
+            const lines = text.split('\n');
+            for (let i = lines.length - 1; i >= 0; i--) {
+              if (lines[i].trim().toUpperCase() === 'DONE') {
+                const tail = lines.slice(i + 1)
+                  .filter(function(l) { return l.trim().length > 0; });
+                if (tail.length > 0 && tail.length <= 3 &&
+                    tail.every(function(l) { return l.trim().length < 20; })) {
+                  text = lines.slice(0, i + 1).join('\n').trim();
+                }
+                break;
+              }
             }
           }
 

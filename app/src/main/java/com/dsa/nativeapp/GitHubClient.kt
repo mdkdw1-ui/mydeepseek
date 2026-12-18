@@ -36,6 +36,9 @@ class GitHubClient(private val token: String) {
         private const val API = "https://api.github.com"
     }
 
+    private fun encodeQuery(value: String): String =
+        URLEncoder.encode(value, "UTF-8")
+
     private fun encodePath(path: String): String {
         return path.split("/").joinToString("/") {
             URLEncoder.encode(it, "UTF-8").replace("+", "%20")
@@ -71,9 +74,20 @@ class GitHubClient(private val token: String) {
     /** 저장소의 현재 소스 파일들을 프롬프트에 넣을 수 있게 모아 옵니다. */
     fun fetchSourceContext(owner: String, repo: String, branch: String): String {
         return try {
+            // 브랜치 이름에 슬래시가 있으면 trees/<브랜치> 경로가 깨집니다.
+            // ref를 커밋 SHA로 바꿔 트리를 조회합니다.
+            val (refCode, refBody) = request(
+                "GET", "$API/repos/$owner/$repo/git/ref/heads/$branch"
+            )
+            val treeRef = if (refCode == 200) {
+                JSONObject(refBody).optJSONObject("object")
+                    ?.optString("sha")?.ifBlank { null } ?: branch
+            } else {
+                branch
+            }
             val (code, body) = request(
                 "GET",
-                "$API/repos/$owner/$repo/git/trees/$branch?recursive=1"
+                "$API/repos/$owner/$repo/git/trees/$treeRef?recursive=1"
             )
             if (code !in 200..299) return ""
             val tree = JSONObject(body).optJSONArray("tree") ?: return ""
@@ -105,10 +119,11 @@ class GitHubClient(private val token: String) {
             ).map { it.first }
             val sb = StringBuilder()
             var includedJava = 0
+            val hasJava = sorted.any { it.contains("src/main/java") }
             for (path in sorted) {
                 val (c, b) = request(
                     "GET",
-                    "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+                    "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
                 )
                 if (c !in 200..299) continue
                 val encoded = JSONObject(b).optString("content")
@@ -121,7 +136,9 @@ class GitHubClient(private val token: String) {
                 // 없다고 거부합니다. 전체 42,000자를 넘기지 않되,
                 // build.gradle.kts와 핵심 파일 1개는 한도를 넘어도 넣고,
                 // 큰 파일을 건너뛴 뒤에도 작은 파일은 계속 채웁니다.
-                if (includedJava >= 1 &&
+                // Java 파일이 없는 저장소에서는 한도가 영원히 안 걸려
+                // XML만으로 프롬프트가 한없이 커졌습니다.
+                if ((includedJava >= 1 || !hasJava) && sb.isNotEmpty() &&
                     sb.length + minOf(content.length, 10000) > 24000
                 ) {
                     continue
@@ -153,12 +170,22 @@ class GitHubClient(private val token: String) {
         return try {
             val (code, body) = request(
                 "GET",
-                "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+                "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
             )
             if (code !in 200..299) return null
-            val encoded = JSONObject(body).optString("content")
-                .replace("\n", "")
-            if (encoded.isEmpty()) return null
+            val obj = JSONObject(body)
+            val encoded = obj.optString("content").replace("\n", "")
+            if (encoded.isEmpty()) {
+                // 빈 파일은 없는 파일이 아닙니다. 예전에는 빈 파일에
+                // PATCH하면 "현재 파일 없음"으로 실패했습니다.
+                // 1MB 넘는 파일은 Contents API가 내용을 주지 않습니다.
+                if (obj.optInt("size") == 0) return ""
+                AppLog.log(
+                    "파일 내용을 받지 못했습니다 · $path · " +
+                        "${obj.optInt("size")} bytes (1MB 초과 가능)"
+                )
+                return null
+            }
             String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
         } catch (e: Exception) {
             null
@@ -201,7 +228,7 @@ class GitHubClient(private val token: String) {
     // true=있음, false=없음(404), null=조회 실패(있을 수 있으므로 덮어쓰면 안 됨)
     fun fileExists(owner: String, repo: String, path: String, branch: String): Boolean? {
         return try {
-            val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+            val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
             when (request("GET", url).first) {
                 200 -> true
                 404 -> false
@@ -213,7 +240,7 @@ class GitHubClient(private val token: String) {
     }
 
     private fun getFileSha(owner: String, repo: String, path: String, branch: String): String? {
-        val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=$branch"
+        val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
         val (code, text) = request("GET", url)
         if (code != 200) return null
         return JSONObject(text).optString("sha").ifBlank { null }
@@ -412,11 +439,42 @@ class GitHubClient(private val token: String) {
 
     fun latestRun(owner: String, repo: String, branch: String): RunInfo? {
         return try {
-            val url = "$API/repos/$owner/$repo/actions/runs?branch=$branch&per_page=1"
+            val url = "$API/repos/$owner/$repo/actions/runs?branch=${encodeQuery(branch)}&per_page=1"
             val (code, text) = request("GET", url)
             if (code != 200) return null
             val runs = JSONObject(text).optJSONArray("workflow_runs") ?: return null
             if (runs.length() == 0) null else parseRun(runs.getJSONObject(0))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 특정 커밋의 실행을 찾습니다. 최신 실행만 보면 그 사이 새 push가
+     * 있을 때 옛 커밋 빌드 완료를 영원히 놓칩니다.
+     */
+    fun runForCommit(
+        owner: String,
+        repo: String,
+        branch: String,
+        commitSha: String
+    ): RunInfo? {
+        return try {
+            val url = "$API/repos/$owner/$repo/actions/runs" +
+                "?branch=${encodeQuery(branch)}&per_page=20"
+            val (code, text) = request("GET", url)
+            if (code != 200) return null
+            val runs = JSONObject(text).optJSONArray("workflow_runs")
+                ?: return null
+            for (i in 0 until runs.length()) {
+                val run = parseRun(runs.getJSONObject(i))
+                if (run.headSha == commitSha ||
+                    run.headSha.startsWith(commitSha.take(7))
+                ) {
+                    return run
+                }
+            }
+            null
         } catch (e: Exception) {
             null
         }
@@ -440,6 +498,8 @@ class GitHubClient(private val token: String) {
             val result = mutableListOf<ArtifactInfo>()
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
+                // 만료된 아티팩트는 받아도 실패합니다.
+                if (obj.optBoolean("expired")) continue
                 result.add(
                     ArtifactInfo(
                         id = obj.optLong("id"),

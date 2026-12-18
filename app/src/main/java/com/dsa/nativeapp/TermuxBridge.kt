@@ -84,6 +84,10 @@ object TermuxBridge {
         }
     }
 
+    /** 명령이 실제로 시작됐는지(last.log 생성 여부). */
+    fun outputStarted(context: Context): Boolean =
+        File(outputDir(context), "last.log").exists()
+
     fun readOutput(context: Context): String {
         val file = File(outputDir(context), "last.log")
         return if (file.exists()) file.readText() else ""
