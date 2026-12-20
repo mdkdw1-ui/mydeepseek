@@ -129,6 +129,192 @@ object FileBlockParser {
         return result
     }
 
+    enum class PatchMatchType { EXACT, TRAILING_WHITESPACE, TRIMMED_INDENT }
+
+    data class PatchApplyResult(
+        val content: String,
+        val matchType: PatchMatchType?
+    ) {
+        val applied: Boolean get() = matchType != null
+    }
+
+    private data class LineSpan(
+        val start: Int,
+        val contentEnd: Int,
+        val end: Int
+    )
+
+    /**
+     * PATCH 찾기 구간을 3단계로 매칭합니다.
+     * 1. 원본과 바이트 100% 일치(기존 동작 그대로 즉시 치환)
+     * 2. 줄 끝 공백만 다른 경우(줄 단위, 전체 파일에서 유일하게 1곳일 때만)
+     * 3. 각 줄 앞뒤 공백(들여쓰기)만 다른 경우(전체 파일에서 유일하게 1곳일 때만)
+     * 2·3단계는 0곳이거나 2곳 이상이면 적용하지 않아 오치환을 막습니다.
+     */
+    fun applyPatchSmart(
+        content: String,
+        find: String,
+        replace: String
+    ): PatchApplyResult {
+        if (find.isEmpty()) return PatchApplyResult(content, null)
+        val exactIndex = content.indexOf(find)
+        if (exactIndex >= 0) {
+            return PatchApplyResult(
+                content.substring(0, exactIndex) + replace +
+                    content.substring(exactIndex + find.length),
+                PatchMatchType.EXACT
+            )
+        }
+        val normalizedFind = find.trim('\n', '\r')
+        if (normalizedFind.isBlank()) return PatchApplyResult(content, null)
+        val trailingRange = matchIgnoringTrailingWhitespace(content, normalizedFind)
+        if (trailingRange != null) {
+            return PatchApplyResult(
+                content.substring(0, trailingRange.first) + replace +
+                    content.substring(trailingRange.last + 1),
+                PatchMatchType.TRAILING_WHITESPACE
+            )
+        }
+        val trimmedRange = matchIgnoringLineIndent(content, normalizedFind)
+        if (trimmedRange != null) {
+            val indent = lineIndentAt(content, trimmedRange.first)
+            val aligned = alignReplacement(replace, indent)
+            return PatchApplyResult(
+                content.substring(0, trimmedRange.first) + aligned +
+                    content.substring(trimmedRange.last + 1),
+                PatchMatchType.TRIMMED_INDENT
+            )
+        }
+        return PatchApplyResult(content, null)
+    }
+
+    /** 기존 호출부 호환용: 여러 PATCH 조각을 3단계 매칭으로 적용합니다. */
+    fun applyPatchAuto(content: String, patchContent: String): String {
+        var result = content
+        for (part in patchContent.split("\u0001")) {
+            val body = part.removePrefix(PATCH_MARKER)
+            val sep = body.indexOf("\u0000")
+            if (sep < 0) continue
+            val find = body.substring(0, sep)
+            val replace = body.substring(sep + 1)
+            val outcome = applyPatchSmart(result, find, replace)
+            if (outcome.applied) result = outcome.content
+        }
+        return result
+    }
+
+    private fun splitLineSpans(text: String): List<LineSpan> {
+        if (text.isEmpty()) return emptyList()
+        val spans = mutableListOf<LineSpan>()
+        var i = 0
+        val length = text.length
+        while (i < length) {
+            val start = i
+            var contentEnd = length
+            var end = length
+            var j = i
+            while (j < length) {
+                if (text[j] == '\n') {
+                    contentEnd = if (j > start && text[j - 1] == '\r') j - 1 else j
+                    end = j + 1
+                    break
+                }
+                j++
+            }
+            spans.add(LineSpan(start, contentEnd, end))
+            i = end
+        }
+        return spans
+    }
+
+    private fun lineText(text: String, span: LineSpan): String =
+        text.substring(span.start, span.contentEnd)
+
+    private fun matchIgnoringTrailingWhitespace(
+        content: String,
+        find: String
+    ): IntRange? {
+        val spans = splitLineSpans(content)
+        val findLines = find.split('\n').map { it.trimEnd(' ', '\t', '\r') }
+        if (findLines.isEmpty() || findLines.size > spans.size) return null
+        var matchStart = -1
+        var matchEnd = -1
+        var count = 0
+        for (i in 0..spans.size - findLines.size) {
+            var matched = true
+            for (j in findLines.indices) {
+                val line = lineText(content, spans[i + j]).trimEnd(' ', '\t')
+                if (line != findLines[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) {
+                count++
+                if (count > 1) return null
+                matchStart = spans[i].start
+                matchEnd = spans[i + findLines.size - 1].contentEnd - 1
+            }
+        }
+        return if (count == 1) matchStart..matchEnd else null
+    }
+
+    private fun matchIgnoringLineIndent(
+        content: String,
+        find: String
+    ): IntRange? {
+        val spans = splitLineSpans(content)
+        val findLines = find.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (findLines.isEmpty() || spans.isEmpty()) return null
+        var matchStart = -1
+        var matchEnd = -1
+        var count = 0
+        for (i in spans.indices) {
+            if (lineText(content, spans[i]).trim() != findLines[0]) continue
+            var j = 0
+            var k = i
+            while (k < spans.size && j < findLines.size) {
+                val line = lineText(content, spans[k]).trim()
+                if (line.isEmpty()) {
+                    k++
+                    continue
+                }
+                if (line != findLines[j]) break
+                j++
+                k++
+            }
+            if (j == findLines.size) {
+                count++
+                if (count > 1) return null
+                matchStart = spans[i].start
+                matchEnd = spans[k - 1].contentEnd - 1
+            }
+        }
+        return if (count == 1) matchStart..matchEnd else null
+    }
+
+    private fun lineIndentAt(content: String, lineStart: Int): String {
+        var i = lineStart
+        while (i < content.length &&
+            (content[i] == ' ' || content[i] == '\t')
+        ) {
+            i++
+        }
+        return content.substring(lineStart, i)
+    }
+
+    private fun alignReplacement(replace: String, indent: String): String {
+        // 상대 들여쓰기를 유지합니다. 줄마다 trim하면 중첩 블록 구조가 깨집니다.
+        val rawLines = replace.lines()
+        val minIndent = rawLines
+            .filter { it.isNotBlank() }
+            .minOfOrNull { line -> line.takeWhile { it == ' ' }.length } ?: 0
+        return rawLines.map { line ->
+            if (line.isBlank()) line
+            else indent + line.drop(minIndent)
+        }.joinToString("\n")
+    }
+
     fun parseFiles(text: String): List<FileBlock> {
         // 문서 순서대로 합쳐야 FILE 뒤 PATCH, PATCH 뒤 FILE의 뜻이
         // 유지됩니다. 예전에는 PATCH를 먼저 모아 순서와 무관하게
@@ -236,7 +422,7 @@ object FileBlockParser {
                     block.content.startsWith(PATCH_MARKER) ->
                     FileBlock(
                         block.path,
-                        applyPatchExact(prev.content, block.content)
+                        applyPatchAuto(prev.content, block.content)
                     )
                 else -> block
             }

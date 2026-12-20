@@ -1,6 +1,7 @@
 package com.dsa.nativeapp
 
 import android.content.Context
+import org.json.JSONArray
 
 /**
  * GitHub 연동 설정 저장소.
@@ -47,6 +48,34 @@ class SettingsStore(context: Context) {
         set(value) {
             prefs.edit().putString("deepseek_limited_date", value).apply()
         }
+
+    /** 최근 작업 지시 마지막 5개 (JSON 배열로 저장) */
+    var recentInstructions: List<String>
+        get() {
+            val raw = prefs.getString("recent_instructions", "") ?: ""
+            if (raw.isBlank()) return emptyList()
+            return try {
+                val array = JSONArray(raw)
+                (0 until array.length()).mapNotNull { index ->
+                    array.optString(index).takeIf { it.isNotBlank() }
+                }
+            } catch (e: Exception) {
+                emptyList()
+            }
+        }
+        set(value) {
+            val array = JSONArray()
+            value.take(5).forEach { if (it.isNotBlank()) array.put(it) }
+            prefs.edit().putString("recent_instructions", array.toString()).apply()
+        }
+
+    fun addRecentInstruction(instruction: String) {
+        val trimmed = instruction.trim()
+        if (trimmed.isEmpty()) return
+        val updated = listOf(trimmed) +
+            recentInstructions.filter { it != trimmed }
+        recentInstructions = updated.take(5)
+    }
 
     fun isReady(): Boolean {
         return token.isNotBlank() && owner.isNotBlank() && repo.isNotBlank()

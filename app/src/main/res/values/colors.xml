@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="navy_bg">#0B1424</color>
+    <color name="navy_header_start">#0F1A2E</color>
+    <color name="navy_header_end">#15233D</color>
+    <color name="navy_panel">#111D33</color>
+    <color name="navy_panel_stroke">#2A4168</color>
+    <color name="navy_button">#1A2B49</color>
+    <color name="navy_button_pressed">#24395F</color>
+    <color name="navy_chip">#16253F</color>
+    <color name="navy_chip_pressed">#22375A</color>
+    <color name="input_bg">#0E192C</color>
+    <color name="input_stroke">#2A4168</color>
+    <color name="ripple_blue">#334B82F6</color>
+    <color name="text_primary">#E8F0FA</color>
+    <color name="text_muted">#93A9C8</color>
+    <color name="text_disabled">#64748B</color>
+    <color name="accent_blue">#3B82F6</color>
+    <color name="accent_blue_deep">#1D4ED8</color>
+    <color name="accent_gold">#FFC857</color>
+    <color name="status_ready">#22C55E</color>
+    <color name="status_running">#F59E0B</color>
+    <color name="status_done">#38BDF8</color>
+    <color name="status_error">#EF4444</color>
+</resources>

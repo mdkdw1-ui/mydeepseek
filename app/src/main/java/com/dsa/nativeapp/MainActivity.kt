@@ -6,6 +6,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +15,7 @@ import android.os.Looper
 import android.text.InputType
 import android.util.Log
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
@@ -31,7 +34,10 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.updatePadding
 import com.dsa.nativeapp.databinding.ActivityMainBinding
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -142,15 +148,41 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        // 상태바/내비게이션 바/키보드와 겹치지 않게 시스템 여백 적용
+        // 상태바/내비게이션 바/키보드와 겹치지 않게 Edge-to-Edge + WindowInsets 적용.
+        // 헤더는 상태바 뒤까지 배경을 늘리고, 하단 입력 패널은 키보드 위로 올라오게
+        // bottom margin을 인셋만큼 조절해 WebView와 입력창이 깨지지 않게 합니다.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, binding.root).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        val density = resources.displayMetrics.density
+        val headerBaseTop = binding.headerBar.paddingTop
+        val panelBaseBottom =
+            (binding.inputPanel.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin
+        val panelExtraGap = (4 * density).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
-            )
-            val extraBottom = (8 * resources.displayMetrics.density).toInt()
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom + extraBottom)
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            if (view.paddingLeft != bars.left || view.paddingRight != bars.right) {
+                view.setPadding(bars.left, 0, bars.right, 0)
+            }
+            val headerTop = headerBaseTop + bars.top
+            if (binding.headerBar.paddingTop != headerTop) {
+                binding.headerBar.updatePadding(top = headerTop)
+            }
+            val bottomInset = maxOf(bars.bottom, ime.bottom)
+            val panelParams =
+                binding.inputPanel.layoutParams as ViewGroup.MarginLayoutParams
+            val targetBottom = panelBaseBottom + bottomInset +
+                if (bottomInset > 0) panelExtraGap else 0
+            if (panelParams.bottomMargin != targetBottom) {
+                panelParams.bottomMargin = targetBottom
+                binding.inputPanel.layoutParams = panelParams
+            }
             insets
         }
+        ViewCompat.requestApplyInsets(binding.root)
 
         settings = SettingsStore(this)
         // 로그인 세션이 든 WebView를 USB 디버깅으로 열어 두지 않습니다.
@@ -222,6 +254,12 @@ class MainActivity : AppCompatActivity() {
             binding.webView.reload()
             status("새로고침")
         }
+
+        binding.chipFixBuild.setOnClickListener { fillPrompt("빌드 오류 수정") }
+        binding.chipUiUpgrade.setOnClickListener { fillPrompt("UI 고급화") }
+        binding.chipCodeReview.setOnClickListener { fillPrompt("코드 점검") }
+        binding.chipAddTests.setOnClickListener { fillPrompt("테스트 추가") }
+        binding.chipRecent.setOnClickListener { showRecentInstructionsDialog() }
 
         binding.newChatButton.setOnClickListener {
             if (agentRunning) {
@@ -311,6 +349,7 @@ class MainActivity : AppCompatActivity() {
             toast("작업 지시를 입력하세요.")
             return
         }
+        if (taskOverride == null) settings.addRecentInstruction(task)
 
         if (taskOverride == null) buildFixAttempts = 0
         requestNotificationPermission()
@@ -702,9 +741,10 @@ class MainActivity : AppCompatActivity() {
                     block.content.startsWith(FileBlockParser.PATCH_MARKER) ->
                     // 전체 파일을 받은 뒤 온 PATCH는 그 파일에 적용합니다.
                     // 예전에는 PATCH가 전체 내용을 덮어써 사라졌습니다.
+                    // 3단계 퍼지 매칭(정확 → 줄 끝 공백 → 들여쓰기)을 씁니다.
                     FileBlockParser.FileBlock(
                         block.path,
-                        FileBlockParser.applyPatchExact(
+                        FileBlockParser.applyPatchAuto(
                             prev.content, block.content
                         )
                     )
@@ -1055,69 +1095,30 @@ class MainActivity : AppCompatActivity() {
                         patchFailed++
                         continue
                     }
-                    if (current!!.contains(find)) {
-                        current = current.replaceFirst(find, replace)
+                    // 3단계 퍼지 매칭: 정확 → 줄 끝 공백 무시 → 들여쓰기 무시.
+                    // 2·3단계는 전체 파일에서 유일하게 1곳일 때만 적용합니다.
+                    val outcome = FileBlockParser.applyPatchSmart(
+                        current!!, find, replace
+                    )
+                    if (outcome.applied) {
+                        current = outcome.content
                         applied++
+                        when (outcome.matchType) {
+                            FileBlockParser.PatchMatchType.TRAILING_WHITESPACE ->
+                                AppLog.log("PATCH 줄 끝 공백 무시 적용 · ${file.path}")
+                            FileBlockParser.PatchMatchType.TRIMMED_INDENT ->
+                                AppLog.log("PATCH 공백 무시 적용 · ${file.path}")
+                            else -> Unit
+                        }
                     } else {
-                        // 웹 화면에서 복사되며 들여쓰기가 사라질 수 있어,
-                        // 줄 앞뒤 공백을 무시하고 줄 단위로 다시 찾습니다.
-                        val curLines = current!!.lines().toMutableList()
-                        val findLines = find.lines()
-                            .map { it.trim() }.filter { it.isNotEmpty() }
-                        var startAt = -1
-                        var endAt = -1
-                        if (findLines.isNotEmpty()) {
-                            // 현재 파일 쪽 빈 줄은 건너뛰고 찾습니다.
-                            // 제공된 소스에 빈 줄이 끼어 찾기 부분이
-                            // 어긋나는 경우가 반복됐습니다.
-                            for (i in curLines.indices) {
-                                if (curLines[i].trim() != findLines[0]) continue
-                                var j = 0
-                                var k = i
-                                while (k < curLines.size && j < findLines.size) {
-                                    val line = curLines[k].trim()
-                                    if (line.isEmpty()) {
-                                        k++
-                                        continue
-                                    }
-                                    if (line != findLines[j]) break
-                                    j++
-                                    k++
-                                }
-                                if (j == findLines.size) {
-                                    startAt = i
-                                    endAt = k
-                                    break
-                                }
-                            }
-                        }
-                        if (startAt >= 0) {
-                            val indent = curLines[startAt]
-                                .takeWhile { it == ' ' || it == '\t' }
-                            // 상대 들여쓰기를 유지합니다. 줄마다 trim하면
-                            // 중첩 블록 구조가 깨집니다.
-                            val rawLines = replace.lines()
-                            val minIndent = rawLines
-                                .filter { it.isNotBlank() }
-                                .minOfOrNull { line ->
-                                    line.takeWhile { it == ' ' }.length
-                                } ?: 0
-                            val replaceLines = rawLines.map { line ->
-                                if (line.isBlank()) line
-                                else indent + line.drop(minIndent)
-                            }
-                            repeat(endAt - startAt) { curLines.removeAt(startAt) }
-                            curLines.addAll(startAt, replaceLines)
-                            current = curLines.joinToString("\n")
-                            applied++
-                            AppLog.log("PATCH 공백 무시 적용 · ${file.path}")
-                        } else {
-                            AppLog.log(
-                                "PATCH 찾기 실패 · ${file.path} · 찾기 첫 줄: " +
-                                    (findLines.firstOrNull() ?: "").take(80)
-                            )
-                            patchFailed++
-                        }
+                        val findHead = find.lines()
+                            .map { it.trim() }
+                            .firstOrNull { it.isNotEmpty() }
+                            ?.take(80) ?: ""
+                        AppLog.log(
+                            "PATCH 찾기 실패 · ${file.path} · 찾기 첫 줄: $findHead"
+                        )
+                        patchFailed++
                     }
                 }
                 if (applied > 0) {
@@ -1942,6 +1943,7 @@ class MainActivity : AppCompatActivity() {
             toast("작업 지시를 입력하세요.")
             return
         }
+        settings.addRecentInstruction(prompt)
 
         forceDeepThink(showToast = false)
         binding.webView.postDelayed({ submitPrompt(prompt) }, 350)
@@ -2382,7 +2384,74 @@ class MainActivity : AppCompatActivity() {
 
     private fun status(message: String) {
         AppLog.logStatus(message)
-        uiHandler.post { binding.statusText.text = message }
+        uiHandler.post {
+            binding.statusText.text = message
+            updateStatusBadge(message)
+        }
+    }
+
+    /** 상태 문구에 따라 헤더의 연결/단계 배지(● READY/RUNNING/DONE/ERROR)를 바꿉니다. */
+    private fun updateStatusBadge(message: String) {
+        val error = listOf(
+            "실패", "오류", "중단", "거부", "초과", "취소", "없음",
+            "중지", "못했", "불가", "한도"
+        ).any { message.contains(it) }
+        val done = !error && listOf("완료", "성공").any { message.contains(it) }
+        val running = !error && !done && listOf(
+            "대기", "시작", "전송", "실행", "요청", "확인",
+            "받는 중", "가져오는 중", "준비 중", "중"
+        ).any { message.contains(it) }
+        val label: String
+        val colorRes: Int
+        when {
+            error -> {
+                label = "ERROR"
+                colorRes = R.color.status_error
+            }
+            done -> {
+                label = "DONE"
+                colorRes = R.color.status_done
+            }
+            running -> {
+                label = "RUNNING"
+                colorRes = R.color.status_running
+            }
+            else -> {
+                label = "READY"
+                colorRes = R.color.status_ready
+            }
+        }
+        val color = ContextCompat.getColor(this, colorRes)
+        binding.statusBadge.text = "● $label"
+        binding.statusBadge.setTextColor(color)
+        binding.statusBadge.backgroundTintList = ColorStateList.valueOf(
+            Color.argb(44, Color.red(color), Color.green(color), Color.blue(color))
+        )
+    }
+
+    /** 빠른 지시 칩을 눌렀을 때 입력창에 바로 채웁니다. */
+    private fun fillPrompt(text: String) {
+        binding.promptInput.setText(text)
+        binding.promptInput.setSelection(text.length)
+    }
+
+    /** SharedPreferences에 저장된 마지막 5개 지시를 골라 다시 사용합니다. */
+    private fun showRecentInstructionsDialog() {
+        val recent = settings.recentInstructions
+        if (recent.isEmpty()) {
+            toast("최근 지시가 없습니다.")
+            return
+        }
+        val labels = recent.mapIndexed { index, item ->
+            val first = item.lineSequence().firstOrNull()?.trim().orEmpty()
+            val shown = if (first.length > 60) first.take(60) + "…" else first
+            shown.ifBlank { "지시 ${index + 1}" }
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("최근 지시")
+            .setItems(labels) { _, which -> fillPrompt(recent[which]) }
+            .setNegativeButton("닫기", null)
+            .show()
     }
 
     private fun installCrashLogger() {
