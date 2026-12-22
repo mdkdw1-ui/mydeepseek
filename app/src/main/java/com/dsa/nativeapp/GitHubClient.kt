@@ -1,16 +1,26 @@
 package com.dsa.nativeapp
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.IOException
 import java.net.URLEncoder
 
 /**
  * GitHub REST API 클라이언트.
- * 모든 메서드는 블로킹 호출이므로 백그라운드 스레드에서 실행해야 합니다.
+ * OkHttp 싱글톤([NetworkClient])을 공유하며, 모든 메서드는 suspend 함수입니다.
+ * 호출 측에서 `Dispatchers.IO`(또는 코루틴)에서 실행하고, 코루틴이 취소되면
+ * 진행 중인 HTTP 호출도 끊고 [CancellationException]을 그대로 전파합니다.
  */
 class GitHubClient(private val token: String) {
 
@@ -34,6 +44,7 @@ class GitHubClient(private val token: String) {
 
     companion object {
         private const val API = "https://api.github.com"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
     private fun encodeQuery(value: String): String =
@@ -45,34 +56,46 @@ class GitHubClient(private val token: String) {
         }
     }
 
-    private fun request(method: String, url: String, body: JSONObject? = null): Pair<Int, String> {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        try {
-            conn.requestMethod = method
-            conn.connectTimeout = 15000
-            conn.readTimeout = 30000
-            conn.instanceFollowRedirects = false
-            conn.setRequestProperty("Authorization", "Bearer $token")
-            conn.setRequestProperty("Accept", "application/vnd.github+json")
-            conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-            conn.setRequestProperty("User-Agent", "DSA-Native")
-            if (body != null) {
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            return code to text
-        } finally {
-            conn.disconnect()
+    /**
+     * GitHub REST 호출. 공용 OkHttpClient로 실행하고, GET은 일시적 5xx·네트워크 오류 시
+     * 재시도합니다([executeWithRetry]). 취소 예외는 삼키지 않고 그대로 던집니다.
+     */
+    private suspend fun request(
+        method: String,
+        url: String,
+        body: JSONObject? = null
+    ): HttpResponse {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", NetworkClient.USER_AGENT)
+        val payload = body?.let {
+            it.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE)
+        }
+        when (method) {
+            "GET" -> builder.get()
+            "HEAD" -> builder.head()
+            "DELETE" -> if (payload != null) builder.delete(payload) else builder.delete()
+            else -> builder.method(
+                method,
+                payload ?: ByteArray(0).toRequestBody(null)
+            )
+        }
+        val request = builder.build()
+        val response = executeWithRetry(
+            method = method,
+            newCall = { NetworkClient.client.newCall(request) }
+        )
+        response.use { resp ->
+            val text = resp.body?.string().orEmpty()
+            return HttpResponse(resp.code, text)
         }
     }
 
-    /** 토큰 검증. 성공하면 로그인 아이디, 실패하면 null. */
     /** 저장소의 현재 소스 파일들을 프롬프트에 넣을 수 있게 모아 옵니다. */
-    fun fetchSourceContext(owner: String, repo: String, branch: String): String {
+    suspend fun fetchSourceContext(owner: String, repo: String, branch: String): String {
         return try {
             // 브랜치 이름에 슬래시가 있으면 trees/<브랜치> 경로가 깨집니다.
             // ref를 커밋 SHA로 바꿔 트리를 조회합니다.
@@ -121,6 +144,8 @@ class GitHubClient(private val token: String) {
             var includedJava = 0
             val hasJava = sorted.any { it.contains("src/main/java") }
             for (path in sorted) {
+                // 파일이 많으면 수십 번 호출되므로 취소 신호를 사이사이 확인합니다.
+                currentCoroutineContext().ensureActive()
                 val (c, b) = request(
                     "GET",
                     "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
@@ -159,12 +184,14 @@ class GitHubClient(private val token: String) {
                 sb.append("\n")
             }
             sb.toString()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ""
         }
     }
 
-    fun fetchFileContent(
+    suspend fun fetchFileContent(
         owner: String, repo: String, path: String, branch: String
     ): String? {
         return try {
@@ -187,22 +214,26 @@ class GitHubClient(private val token: String) {
                 return null
             }
             String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
-    fun validateToken(): String? {
+    suspend fun validateToken(): String? {
         return try {
             val (code, text) = request("GET", "$API/user")
             if (code == 200) JSONObject(text).optString("login").ifBlank { null } else null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
     /** 새 저장소 생성. 성공하면 true. */
-    fun createRepo(name: String, isPrivate: Boolean, description: String): Boolean {
+    suspend fun createRepo(name: String, isPrivate: Boolean, description: String): Boolean {
         return try {
             val body = JSONObject()
                 .put("name", name)
@@ -211,35 +242,41 @@ class GitHubClient(private val token: String) {
                 .put("auto_init", true)
             val (code, _) = request("POST", "$API/user/repos", body)
             code == 201
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             false
         }
     }
 
-    fun repoExists(owner: String, repo: String): Boolean {
+    suspend fun repoExists(owner: String, repo: String): Boolean {
         return try {
             val (code, _) = request("GET", "$API/repos/$owner/$repo")
             code == 200
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             false
         }
     }
 
     // true=있음, false=없음(404), null=조회 실패(있을 수 있으므로 덮어쓰면 안 됨)
-    fun fileExists(owner: String, repo: String, path: String, branch: String): Boolean? {
+    suspend fun fileExists(owner: String, repo: String, path: String, branch: String): Boolean? {
         return try {
             val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
-            when (request("GET", url).first) {
+            when (request("GET", url).code) {
                 200 -> true
                 404 -> false
                 else -> null
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
-    private fun getFileSha(owner: String, repo: String, path: String, branch: String): String? {
+    private suspend fun getFileSha(owner: String, repo: String, path: String, branch: String): String? {
         val url = "$API/repos/$owner/$repo/contents/${encodePath(path)}?ref=${encodeQuery(branch)}"
         val (code, text) = request("GET", url)
         if (code != 200) return null
@@ -250,7 +287,7 @@ class GitHubClient(private val token: String) {
      * 파일 하나를 생성/수정 커밋합니다.
      * 기존 파일이면 현재 SHA를 읽어 함께 보냅니다.
      */
-    fun putFile(
+    suspend fun putFile(
         owner: String,
         repo: String,
         path: String,
@@ -272,10 +309,12 @@ class GitHubClient(private val token: String) {
                 val commitSha = JSONObject(text).optJSONObject("commit")?.optString("sha")
                 PutResult(true, commitSha, null)
             } else {
-                PutResult(false, null, "HTTP $code: ${text.take(300)}")
+                PutResult(false, null, GitHubErrors.httpFailure(code, text))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            PutResult(false, null, e.message ?: e.javaClass.simpleName)
+            PutResult(false, null, GitHubErrors.describe(e))
         }
     }
 
@@ -284,7 +323,7 @@ class GitHubClient(private val token: String) {
      * 파일마다 커밋하면 그 수만큼 Actions 빌드가 돌아가므로,
      * Git Trees API로 한 번에 올려 빌드가 마지막 1개만 돌게 합니다.
      */
-    fun putFiles(
+    suspend fun putFiles(
         owner: String,
         repo: String,
         branch: String,
@@ -367,6 +406,7 @@ class GitHubClient(private val token: String) {
             // 파일별 blob 생성
             val entries = JSONArray()
             for ((path, content) in files) {
+                currentCoroutineContext().ensureActive()
                 val blobBody = JSONObject()
                     .put("content", Base64.encodeToString(content, Base64.NO_WRAP))
                     .put("encoding", "base64")
@@ -421,8 +461,10 @@ class GitHubClient(private val token: String) {
                 return PutResult(false, null, "브랜치 갱신 실패 HTTP $updateCode: ${updateText.take(200)}")
             }
             PutResult(true, newCommitSha, null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            PutResult(false, null, e.message ?: e.javaClass.simpleName)
+            PutResult(false, null, GitHubErrors.describe(e))
         }
     }
 
@@ -437,13 +479,15 @@ class GitHubClient(private val token: String) {
         )
     }
 
-    fun latestRun(owner: String, repo: String, branch: String): RunInfo? {
+    suspend fun latestRun(owner: String, repo: String, branch: String): RunInfo? {
         return try {
             val url = "$API/repos/$owner/$repo/actions/runs?branch=${encodeQuery(branch)}&per_page=1"
             val (code, text) = request("GET", url)
             if (code != 200) return null
             val runs = JSONObject(text).optJSONArray("workflow_runs") ?: return null
             if (runs.length() == 0) null else parseRun(runs.getJSONObject(0))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
@@ -453,7 +497,7 @@ class GitHubClient(private val token: String) {
      * 특정 커밋의 실행을 찾습니다. 최신 실행만 보면 그 사이 새 push가
      * 있을 때 옛 커밋 빌드 완료를 영원히 놓칩니다.
      */
-    fun runForCommit(
+    suspend fun runForCommit(
         owner: String,
         repo: String,
         branch: String,
@@ -475,21 +519,25 @@ class GitHubClient(private val token: String) {
                 }
             }
             null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
-    fun getRun(owner: String, repo: String, runId: Long): RunInfo? {
+    suspend fun getRun(owner: String, repo: String, runId: Long): RunInfo? {
         return try {
             val (code, text) = request("GET", "$API/repos/$owner/$repo/actions/runs/$runId")
             if (code != 200) null else parseRun(JSONObject(text))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
-    fun listArtifacts(owner: String, repo: String, runId: Long): List<ArtifactInfo> {
+    suspend fun listArtifacts(owner: String, repo: String, runId: Long): List<ArtifactInfo> {
         return try {
             val url = "$API/repos/$owner/$repo/actions/runs/$runId/artifacts"
             val (code, text) = request("GET", url)
@@ -510,6 +558,8 @@ class GitHubClient(private val token: String) {
                 )
             }
             result
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emptyList()
         }
@@ -517,53 +567,52 @@ class GitHubClient(private val token: String) {
 
     /**
      * 인증이 필요한 다운로드 URL(아티팩트/로그)을 파일로 받습니다.
-     * GitHub는 302로 서명된 저장소 URL을 주므로, 리다이렉트 대상에는
-     * 인증 헤더를 붙이지 않고 따라갑니다.
+     * GitHub는 302로 서명된 저장소 URL을 주므로, OkHttp가 리다이렉트를 따라가되
+     * 다른 호스트로 넘어갈 때 Authorization 헤더를 자동으로 제거합니다.
+     * 코루틴이 취소되면 진행 중인 다운로드도 즉시 끊습니다.
      */
-    fun downloadToFile(url: String, dest: File): Boolean {
-        var current = url
-        var withAuth = true
+    suspend fun downloadToFile(url: String, dest: File): Boolean {
         try {
-            for (hop in 0 until 5) {
-                val conn = URL(current).openConnection() as HttpURLConnection
-                try {
-                    conn.requestMethod = "GET"
-                    conn.connectTimeout = 15000
-                    conn.readTimeout = 120000
-                    conn.instanceFollowRedirects = false
-                    if (withAuth) {
-                        conn.setRequestProperty("Authorization", "Bearer $token")
-                        conn.setRequestProperty("Accept", "application/vnd.github+json")
-                    }
-                    conn.setRequestProperty("User-Agent", "DSA-Native")
-
-                    val code = conn.responseCode
-                    when {
-                        code in 301..308 -> {
-                            val location = conn.getHeaderField("Location") ?: return false
-                            current = location
-                            withAuth = false
-                        }
-                        code == 200 -> {
-                            dest.parentFile?.mkdirs()
-                            conn.inputStream.use { input ->
-                                dest.outputStream().use { output -> input.copyTo(output) }
-                            }
-                            return dest.exists() && dest.length() > 0
-                        }
-                        else -> return false
-                    }
-                } finally {
-                    conn.disconnect()
-                }
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", NetworkClient.USER_AGENT)
+                .build()
+            val call = NetworkClient.downloadClient.newCall(request)
+            val job = currentCoroutineContext()[Job]
+            val registration = job?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
             }
+            try {
+                call.awaitResponse().use { response ->
+                    if (response.code != 200) return false
+                    val body = response.body ?: return false
+                    val saved = withContext(Dispatchers.IO) {
+                        dest.parentFile?.mkdirs()
+                        dest.outputStream().use { output ->
+                            body.byteStream().use { input -> input.copyTo(output) }
+                        }
+                        dest.exists() && dest.length() > 0
+                    }
+                    return saved
+                }
+            } finally {
+                registration?.dispose()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            // 취소 때문에 끊긴 IOException이면 취소로 바꿔 전파합니다.
+            currentCoroutineContext().ensureActive()
             return false
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             return false
         }
     }
 
-    fun downloadRunLogs(owner: String, repo: String, runId: Long, destZip: File): Boolean {
+    suspend fun downloadRunLogs(owner: String, repo: String, runId: Long, destZip: File): Boolean {
         return downloadToFile("$API/repos/$owner/$repo/actions/runs/$runId/logs", destZip)
     }
 }

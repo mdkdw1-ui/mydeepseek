@@ -38,7 +38,14 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.updatePadding
+import androidx.lifecycle.lifecycleScope
 import com.dsa.nativeapp.databinding.ActivityMainBinding
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
@@ -94,6 +101,8 @@ class MainActivity : AppCompatActivity() {
         return true
     }
     private var pendingProviderSend: (() -> Unit)? = null
+    // 에이전트 시작 시 현재 소스를 가져오는 코루틴. 중지하면 진행 중인 호출도 끊습니다.
+    private var sourceFetchJob: Job? = null
     private var correctionNeeded = false
     private var reloadedWhileWaiting = false
     private var stableCount = 0
@@ -381,22 +390,25 @@ class MainActivity : AppCompatActivity() {
         status("에이전트 시작 · ${providerLabel(currentProvider)}")
         if (currentProvider == "deepseek") forceDeepThink(showToast = false)
         status("현재 소스 가져오는 중")
-        Thread {
-            val fetched = if (settings.token.isNotBlank()) {
-                GitHubClient(settings.token).fetchSourceContext(
-                    settings.owner, settings.repo, settings.branch
-                )
-            } else ""
-            uiHandler.post {
-                // 중지 후 새 작업을 시작한 경우 옛 소스로 새 작업을
-                // 보내지 않습니다.
-                if (agentRunning && seq == agentSeq) {
-                    sourceContext = fetched
-                    AppLog.log("현재 소스 ${sourceContext.length}자 확보")
-                    sendAgentTurn()
-                }
+        // 수동 Thread 대신 IO 디스패처 코루틴을 씁니다. 화면이 닫히면
+        // lifecycleScope가 취소하고, OkHttp 호출도 함께 끊깁니다.
+        sourceFetchJob?.cancel()
+        sourceFetchJob = lifecycleScope.launch {
+            val fetched = withContext(Dispatchers.IO) {
+                if (settings.token.isNotBlank()) {
+                    GitHubClient(settings.token).fetchSourceContext(
+                        settings.owner, settings.repo, settings.branch
+                    )
+                } else ""
             }
-        }.start()
+            // 중지 후 새 작업을 시작한 경우 옛 소스로 새 작업을
+            // 보내지 않습니다.
+            if (agentRunning && seq == agentSeq) {
+                sourceContext = fetched
+                AppLog.log("현재 소스 ${sourceContext.length}자 확보")
+                sendAgentTurn()
+            }
+        }
     }
 
     private fun formatRules(): String {
@@ -814,6 +826,7 @@ class MainActivity : AppCompatActivity() {
         pollSeq++
         submitSeq++
         switchSeq++
+        sourceFetchJob = null
         pendingProviderSend = null
         updateBackgroundWork()
         AgentService.notifyDone(this, "에이전트 완료", message)
@@ -829,6 +842,8 @@ class MainActivity : AppCompatActivity() {
         pollSeq++
         submitSeq++
         switchSeq++
+        sourceFetchJob?.cancel()
+        sourceFetchJob = null
         // 중지 뒤 페이지 로드가 끝나도 프롬프트가 전송되지 않게 합니다.
         pendingProviderSend = null
         updateBackgroundWork()
@@ -1266,7 +1281,7 @@ class MainActivity : AppCompatActivity() {
         bg {
             var finished = false
             for (attempt in 0 until 48) {
-                Thread.sleep(if (attempt == 0) 10000 else 15000)
+                delay(if (attempt == 0) 10000 else 15000)
                 if (!pollingBuild) break
 
                 // 최신 실행만 보면 그 사이 새 push가 있을 때 옛 커밋
@@ -2336,20 +2351,27 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- 공통 ----------
 
-    private fun bg(block: () -> Unit) {
-        Thread {
+    /**
+     * GitHub API·빌드 조회·다운로드 같은 네트워크 작업을 IO 디스패처에서 실행합니다.
+     * lifecycleScope에 묶여 있어 화면이 파괴되면 진행 중인 호출과 UI 콜백이 함께 취소됩니다.
+     */
+    private fun bg(block: suspend () -> Unit) {
+        lifecycleScope.launch {
             try {
-                block()
+                withContext(Dispatchers.IO) { block() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "background failed", e)
                 AppLog.log("백그라운드 작업 실패: ${e.javaClass.simpleName}: ${e.message}")
-                ui { status("작업 실패: ${e.message}") }
+                status("작업 실패: ${e.message}")
             }
-        }.start()
+        }
     }
 
-    private fun ui(block: () -> Unit) {
-        runOnUiThread { block() }
+    /** IO 작업에서 메인 스레드로 안전하게 돌아섭니다. 파괴된 액티비티면 실행되지 않습니다. */
+    private suspend fun ui(block: () -> Unit) {
+        withContext(Dispatchers.Main.immediate) { block() }
     }
 
     private fun updateBackgroundWork() {
@@ -2558,6 +2580,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         agentRunning = false
         pollingBuild = false
+        sourceFetchJob?.cancel()
+        sourceFetchJob = null
         uiHandler.removeCallbacksAndMessages(null)
         binding.webView.destroy()
         super.onDestroy()

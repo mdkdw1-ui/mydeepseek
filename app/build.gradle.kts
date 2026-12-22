@@ -20,8 +20,8 @@ android {
         applicationId = "com.dsa.nativeapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 262
-        versionName = "2.62"
+        versionCode = 263
+        versionName = "2.63"
     }
 
     signingConfigs {
@@ -67,5 +67,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+    // v2.63: GitHub REST 호출을 OkHttp 싱글톤으로 통합하고 수동 스레드를 코루틴으로 정리
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.0")
     testImplementation("junit:junit:4.13.2")
 }
