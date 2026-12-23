@@ -142,7 +142,7 @@ object ProjectTemplate {
         }
 
         // 고정 서명 키: GitHub Secrets(KEYSTORE_BASE64 등)가 있으면 그 키로 서명해
-        // 덮어쓰기 업데이트가 가능하게 하고, 없으면 디버그 키로 폴백합니다.
+        // 덮어쓰기 업데이트가 가능하게 하고, 없으면 워크플로가 빌드를 중단합니다(서명 불일치 방지).
         // 버전은 0.01씩 올립니다 (1.00 -> 1.01 ...), versionCode도 함께 1씩 올립니다.
         val ksFile = file(System.getenv("KEYSTORE_PATH") ?: "release.keystore")
         val ksPassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
@@ -335,7 +335,8 @@ object ProjectTemplate {
                     echo "${'$'}KEYSTORE_BASE64" | base64 -d > app/release.keystore
                     echo "keystore decoded"
                   else
-                    echo "no keystore secret, debug signing fallback"
+                    echo "::error::고정 서명 Secrets(KEYSTORE_BASE64 등)가 없습니다. 디버그 서명으로 빌드하면 나중에 서명 불일치가 되므로 빌드를 중단합니다. Secrets 등록 후 다시 실행하세요."
+                    exit 1
                   fi
 
               - name: Build debug APK

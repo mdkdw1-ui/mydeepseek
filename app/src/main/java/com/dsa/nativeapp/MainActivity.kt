@@ -1771,7 +1771,7 @@ class MainActivity : AppCompatActivity() {
                 val files = ProjectTemplate.files(appName, repoName)
                 AlertDialog.Builder(this)
                     .setTitle("템플릿 push 확인")
-                    .setMessage("$owner/$repoName 에 기본 파일 ${files.size}개를 push하고 빌드할까요?")
+                    .setMessage("$owner/$repoName 에 기본 파일 ${files.size}개를 push하고 빌드할까요?\n\n주의: 고정 서명 Secrets가 등록되지 않은 저장소는 서명 불일치 방지를 위해 빌드가 중단됩니다. 새 저장소는 먼저 Muse에게 서명 Secrets 등록을 요청하세요.")
                     .setPositiveButton("push하고 빌드") { _, _ ->
                         // 취소하면 기존 저장소 설정을 건드리지 않습니다.
                         settings.repo = repoName

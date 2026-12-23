@@ -35,7 +35,8 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 -d > app/release.keystore
             echo "keystore decoded"
           else
-            echo "no keystore secret, debug signing fallback"
+            echo "::error::고정 서명 Secrets(KEYSTORE_BASE64 등)가 없습니다. 디버그 서명으로 빌드하면 나중에 서명 불일치가 되므로 빌드를 중단합니다. Secrets 등록 후 다시 실행하세요."
+            exit 1
           fi
 
       - name: Build debug APK
